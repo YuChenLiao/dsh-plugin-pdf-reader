@@ -38,15 +38,15 @@ function hostCtx() {
 test('卸载后重新装载不会撞上"工具已注册"（热重载路径）', () => {
   const host = hostCtx()
   apply(host.ctx, {})
-  assert.deepEqual([...host.tools.keys()].sort(), ['pdf_extract', 'pdf_ping', 'pdf_read'])
+  assert.deepEqual([...host.tools.keys()].sort(), ['pdf_extract', 'pdf_ping', 'pdf_read', 'pdf_render', 'pdf_search'])
 
-  // 宿主卸载：effect 的 disposer 应该把三个工具摘掉
+  // 宿主卸载：effect 的 disposer 应该把五个工具摘掉
   host.disposeAll()
   assert.equal(host.tools.size, 0)
 
   // 重新装载：不应抛错
   assert.doesNotThrow(() => apply(host.ctx, {}))
-  assert.equal(host.tools.size, 3)
+  assert.equal(host.tools.size, 5)
 })
 
 test('同一文件并发写索引：两份都在，且能按引擎分别查到', async () => {

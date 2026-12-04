@@ -2,7 +2,7 @@
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai) 的 PDF 读取工具：**让模型读 PDF 这件事本身变便宜**。
 
-它不是又一个 PDF 解析器，而是把「模型每次要读 PDF 都得现场写一段脚本、跑一遍、再判断结果能不能用」这件事，收敛成一次工具调用：转换、质量判定、正文分流、按页回读，全部由插件完成，模型只管拿结果。
+它不是又一个 PDF 解析器，而是把「模型每次要读 PDF 都得现场写一段脚本、跑一遍、再判断结果能不能用」这件事，收敛成一套专为上下文预算设计的工具链：转换、质量判定、大纲导航、缓存内检索、按页精读、按页转图看扫描件/图表，全部由插件完成，模型只管按需取用。
 
 ## 为什么需要它
 
@@ -11,14 +11,26 @@
 | 场景 | 现场写脚本 | 本插件 |
 | --- | --- | --- |
 | 小文件（4 页简历，2927 字符） | 576 字符脚本 + 首次运行报错（依赖解析不到）+ 修复重跑，**2–3 轮** | 1 次调用，1 轮；二次读同文件 **5ms** 命中缓存 |
-| 大文件（43 页论文，136800 字符） | 输出 ≈ **34000 token**，还会被 `tool-result-pruner` 截成"头 4096 + 尾 1024"，**中间正文静默丢失** | ≈ **40 token** 的判定块 + handle，正文按页读 |
-| 扫描件（8 页无文本层） | 16 字符，模型分不清"文件坏了"还是"本来没字"，容易反复试错 | 一轮给出 `suspect` +「疑似扫描件」+ 下一步建议 |
+| 大文件（43 页论文，136800 字符） | 输出 ≈ **34000 token**，还会被 `tool-result-pruner` 截成"头 4096 + 尾 1024"，**中间正文静默丢失** | ≈ **40 token** 判定块 + 精简目录 + handle，`pdf_search` 检索定位、`pdf_read` 按页精读 |
+| 扫描件 / 图表（8 页无文本层） | 16 字符，模型分不清"文件坏了"还是"本来没字"，容易反复试错 | 一轮给出 `suspect` + 精确空页清单，可直接 `pdf_render` 按页转 PNG 看图，或定向按页跑 `hybrid` OCR |
 
-真正的价值不在省 token（小文件只省约 10%），而在三件事：
+真正的价值不在省 token（小文件只省约 10%），而在四件事：
 
 1. **不额外消耗模型轮次**——每多一轮都要重发整段上下文；
-2. **大文件不会静默丢正文**——要么全文一次给到，要么一个字都不进上下文，只给句柄；
-3. **提取失败会被明确判定**——编码损坏、扫描件、截断都能识别出来，模型不会拿着垃圾正文硬猜。
+2. **大文件不会静默丢正文，也不必盲翻**——大文件只返判定块、精简目录与句柄，`pdf_search` 毫秒级直达目标页；
+3. **提取失败会被明确判定**——编码损坏、扫描件、截断都能识别出来，模型不会拿着垃圾正文硬猜；
+4. **免装 2GB OCR 也能看扫描件与图表**——内置基于 pdfium WASM 的按页转 PNG 兜底。
+
+## 兼容基线
+
+在 DSH 高频演进阶段，本插件每 `0.1`（`0.x.0`）为一个大版本里程碑，`0.x.y` 为修复补丁。所有宿主（DSH / cordis）依赖已收拢至 `src/host/` 防腐层，同时兼容 cordis 4.0（`ctx.root`）与 cordis 4.2+（`Symbol.for('cordis.root')`）。
+
+| 插件版本 | 实测 DSH 基线 | Node.js | 主要变化 |
+| --- | --- | --- | --- |
+| `v0.2.0` | `0.2.2-rc.1`（并兼容 cordis 4.2 `0.2.3-alpha`） | `^22.19.0 \|\| >=24` | 宿主防腐层、`pdf_search`、大文件 TOC、`pdf_render`、加密 PDF、缓存治理 |
+| `v0.1.x` | `0.2.2-rc.1` | `^22.19.0 \|\| >=24` | 纯文本读取基线（`pdf_ping` / `pdf_extract` / `pdf_read`） |
+
+详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
@@ -42,46 +54,49 @@ cd dsh-plugin-pdf-reader && npm install && npm run build
 dsh plugin --profile <profile> add link:<本地克隆路径>
 ```
 
-## 工具
+## 工具（共 5 个）
 
 ### `pdf_extract`
 
-转换 PDF 并返回正文与质量判定。转换后 ≤ `inlineLimit`（默认 6000 字符）直接给全文；更大的文件只给判定块与 handle。
+转换 PDF 并返回正文与质量判定。转换后 ≤ `inlineLimit`（默认 6000 字符）直接给全文；更大的文件只给判定块、精简目录大纲与 handle。
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `path` | string，必填 | 绝对路径、工作区相对路径，或 `~` 开头 |
 | `pages` | string | 页范围，如 `1-10`；页码是**原文页码**，不重编号 |
+| `password` | string | 加密 PDF 的打开密码（仅内存透传给转换引擎，**绝不落盘或写日志**） |
 | `inlineLimit` | number | 本次调用的字符上限，0 表示总是落盘。同样受 8192 硬顶约束，超过直接报错 |
 | `force` | boolean | 忽略缓存重新转换 |
 | `engine` | enum | `auto`（默认，fast → fallback）· `fast` · `fallback` · `hybrid` |
 
-返回（小文件）：
-
-```
-pdf ok · 4页 · 2927字符 · 0表格 · 21标题 · engine=fast
-handle=bb0f6e32c936
-
-<!-- PAGE 1 -->
-…全文…
-```
-
-返回（大文件，正文不进上下文）：
+返回（大文件，正文不进上下文，附带精简目录）：
 
 ```
 pdf ok · 43页 · 136800字符 · ~34370 tokens · 17表格 · 46标题 · engine=fast
 handle=b27982854e2a
-正文未进上下文：用 pdf_read 按页读取
+目录大纲：
+  P.1 Chain-of-Thought Prompting Elicits Reasoning in Large Language Models
+    P.2 2 Chain-of-Thought Prompting
+    P.8 5 Symbolic Reasoning
+正文未进上下文：用 pdf_search 检索定位，或 pdf_read 按页读取
 ```
 
-返回（可疑）：
+返回（混合扫描件）：自动列出具体空页（如 `pages='3,5'`），引导仅对空页定向 OCR 或转图，而不是整份文档 25s/页硬跑。
 
-```
-pdf suspect · 8页 · 16字符 · 0表格 · 0标题 · engine=fast
-handle=5f6c72428de7
-- 没有任何文本（只有空白）：疑似扫描件或图片版文档，当前引擎没有文本层
-本引擎没有提取到文本，pdf_read 也读不到内容
-```
+### `pdf_search`
+
+在 `pdf_extract` 已缓存的正文中检索关键词或正则表达式（**不重新转换、毫秒级、零 JVM**）。大文件推荐先检索定位页码，再用 `pdf_read` 精读。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `handle` | string，必填 | `pdf_extract` 返回的 12 位十六进制句柄 |
+| `query` | string，必填 | 检索关键词或正则表达式 |
+| `regex` | boolean | 是否作为正则表达式解析，默认 `false` |
+| `caseSensitive` | boolean | 是否区分大小写，默认 `false` |
+| `maxMatches` | number | 最多返回条数，默认 20，上限 50 |
+| `contextChars` | number | 命中前后各保留多少字符上下文，默认 80，上限 200 |
+
+搜索结果自动受安全字符预算约束，不会触发宿主 pruner 截断。
 
 ### `pdf_read`
 
@@ -92,20 +107,34 @@ handle=5f6c72428de7
 | `handle` | string，必填 | `pdf_extract` 返回的句柄（12 位十六进制，格式不对直接拒绝） |
 | `page` | number | 单页，**原文页码**（不是数组下标） |
 | `pageStart` / `pageEnd` | number | 页区间，含两端，同样是原文页码 |
-| `maxChars` | number | 字符上限，默认 `min(inlineLimit, 8000)`；超过 8192 会被 pruner 裁剪 |
-| `offset` | number | 从所选范围第几个字符开始；单页被截断时用它续读 |
+| `maxChars` | number | 字符上限，默认 `min(inlineLimit, 7600)`；**硬顶 8192**，超过直接报错 |
+| `offset` | number | 从所选范围第几个字符开始；截断时尽量对齐换行边界（不劈碎单词和 Markdown 表格）并给出精确 `next_offset` |
 
 **页码来自正文里的页标记**，不是位置序号。`pdf_extract(pages='5-8')` 得到的 handle 只含第 5–8 页，`pdf_read(page=5)` 读第 5 页，`pdf_read(page=1)` 会明确报错并给出可用范围 —— 不会静默夹取到边界页。
 
-单页比 `maxChars` 长时返回 `next_offset`，输出里写明 `用 offset=N 续读`，不会出现"反复读同一段开头"的死循环。
+### `pdf_render`
+
+基于随包内置的 `@hyzyla/pdfium`（WASM）与零依赖纯 TS PNG 编码器，将 PDF 指定页渲染为 PNG 落盘并返回**本地文件路径**（遵循 DSH 工具输出规范，不塞裸 base64 图片块进会话历史）。适合查看扫描件、架构图、数学公式或复杂排版。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `handle` | string | `pdf_extract` 返回的 12 位句柄（与 `path` 二选一） |
+| `path` | string | PDF 路径（与 `handle` 二选一） |
+| `page` | number | 单页原文页码（1 起）；与 `pages` 均省略时默认第 1 页 |
+| `pages` | string | 页范围，如 `"1-3"` 或 `"2,5"`；单次最多渲染 **5 页** |
+| `scale` | number | 渲染缩放倍数（1.0 ≈ 72dpi，默认 `1.5`，范围 `0.5–3.0`） |
+| `password` | string | 加密 PDF 的打开密码（仅内存透传，绝不落盘） |
+
+同参数第二次渲染直接命中磁盘 PNG 缓存。
 
 ### `pdf_ping`
 
-环境体检：Java 版本、每个**真正注册了**的引擎及其可用性原因。只列已注册引擎，不列静态候选表。
+环境与缓存体检：Java 版本、每个**真正注册了**的引擎及其可用性原因、缓存条目数与磁盘占用。
 
 ```
 pong · java=17 (java)
 引擎: fast:ok · fallback:ok
+缓存: 12 条 · 1.4 MB / 上限 200 MB
 ```
 
 ## 三个引擎
@@ -128,7 +157,7 @@ pong · java=17 (java)
 pip install "opendataloader-pdf[hybrid]"     # 106 个包，含 torch / docling，磁盘 1–2 GB
 ```
 
-后端首次启动下载模型约 52s，常驻内存实测 **1296 MB**。插件负责健康检查与拉起（`ctx.subprocess`），不负责 `pip install`。
+后端首次启动下载模型约 52s，常驻内存实测 **1296 MB**。插件负责健康检查与拉起（经由 `src/host/subprocess.ts`），不负责 `pip install`。
 
 **扫描件要读中文必须显式开 OCR**，否则只有乱码：
 
@@ -146,9 +175,11 @@ config:
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 总开关 |
-| `inlineLimit` | `6000` | 入上下文字符上限。**硬顶 8192**：超过会被 dsh 的 `tool-result-pruner` 截成"头 4096 + 尾 1024"，中间正文静默消失，所以超过上限直接报错 |
+| `inlineLimit` | `6000` | 入上下文字符上限。**硬顶 8192**：超过会被 dsh 的 `tool-result-pruner` 截成"头 4096 + 尾 1024"，中间正文静默消失 |
 | `judgeEnabled` | `true` | 关闭后退回"只记录指标、不判定" |
-| `cacheDir` | `~/.dsh/pdf-cache` | 转换结果与指标落盘位置 |
+| `cacheDir` | `~/.dsh/pdf-cache` | 转换结果、指标与页面渲染 PNG 的落盘目录 |
+| `maxCacheMB` | `200` | 缓存磁盘占用上限（MB），0 表示不限制；写入时惰性按旧到新淘汰 |
+| `cacheTtlDays` | `30` | 缓存过期天数，0 表示不过期 |
 | `javaBinary` | `java` | **仅 `pdf_ping` 探测 Java 版本用**；`/fast` 引擎有自己独立的 `javaBinary` |
 
 引擎组件：
@@ -165,19 +196,15 @@ config:
 ~/.dsh/pdf-cache/
   <handle>/            12 位十六进制 = sha256(内容 + 引擎名 + 引擎版本 + 引擎指纹 + pages + 分隔符) 前 12 位
     body.md            转换后的 Markdown（含页标记）
-    meta.json          全部原始指标 + engine + engineVersion + degraded + cachedAt
-                       + pageNumbers（正文里出现的原始页码）+ bodyChars（含标记的交付尺寸）
-    source.json        源文件路径、大小、mtime、sha256、参数
+    meta.json          原始指标 + engine + engineSignature + pageNumbers + bodyChars + outline + emptyPageNumbers
+    source.json        源文件路径、大小、mtime、sha256、参数（绝不含密码）
+    pages/             通过 handle 调用 pdf_render 生成的页面 PNG
+  renders/<sha12>/     直接通过 path 调用 pdf_render 生成的页面 PNG
   index/<sha12>.json   按文件反查的多引擎索引
   index/_recent.json   最近用过的 handle
 ```
 
-**查缓存在引擎探测之前**：读文件算哈希 → 查索引 → 命中直接返回，不再起 JVM、连 `java -version` 都不跑。
-
-两条容易踩的约定：
-
-- **引擎指纹必须进键**，否则切引擎会读到旧引擎的结果；`engine='hybrid'` 这类显式请求还会再按引擎过滤一次索引，绝不会命中 `fast` 的旧条目。
-- **并发写是安全的**：临时文件名唯一、索引读改写串行化，同一进程内两个并发的 `pdf_extract` 不会互相覆盖或让调用失败。
+**查缓存在引擎探测之前**：读文件算哈希 → 查索引 → 命中直接返回，不再起 JVM、连 `java -version` 都不跑。显式指定引擎时会同时校验 `engineSignature`，切换 `backendArgs`（如开 `--force-ocr`）绝不会错命中旧条目。
 
 ## 质量判定
 
@@ -194,69 +221,58 @@ config:
 | `empty_page_ratio` | `> 0.20` | −30 |
 | `last_page_ratio` | `< 0.05`（仅每页 ≥ 100 字符时计） | −15 |
 
-`fallback` 引擎只判 `failed`，不判 `suspect` —— 它的阅读顺序按 PDF 绘制顺序，行与占比类指标不可信。
-
-**只提取部分页时不判空页与末页**：`pdf_extract(pages='1-2')` 时 `empty_page_ratio` 与 `last_page_ratio` 反映的是所选范围而不是整份文档，拿它们判定会把正常文档误报成"疑似扫描件 / 疑似截断"。
+`fallback` 引擎只判 `failed`，不判 `suspect`；只提取部分页时不判空页与末页。
 
 ## 已知限制
 
 | 项 | 说明 |
 | --- | --- |
-| 中文样本只有 5 份 | 阈值对中文论文、中文扫描件的覆盖仍偏薄 |
+| 中文样本只有 5 份 | 阈值对中文论文、中文扫描件、PPT/发票的覆盖仍偏薄 |
 | hybrid 未进自动链 | 实测慢 50–100 倍，且质量不单调更好（同一份中文说明，hybrid 反而把图片数字认成伪表格） |
-| 扫描件依赖 hybrid + OCR | fast/fallback 对无文本层 PDF 只能给 `suspect` |
-| 不做 OCR 之外的版面理解 | 无公式提取、无图表描述、无 tagged-PDF 结构树 |
-| `pdf_read` 的 `offset` 按字符切 | 不按块/句切，跨页续读要给 `pageStart/pageEnd` |
-| 单次交付上限 8192 字符 | 由宿主 `tool-result-pruner` 决定；插件把 `inlineLimit` 与 `pdf_read.maxChars` 都压在这条线下，超了就截断/落盘而不是让宿主悄悄裁掉中间 |
-| 超长 stdout 会被拒绝 | 提取结果超过采集上限（8MB）时插件报错而不是交付残缺正文 —— 残缺会导致缺页、页码错位 |
+| 扫描件文字提取依赖 hybrid + OCR | fast/fallback 对无文本层 PDF 只能给 `suspect`；若只想看内容可用 `pdf_render` 转 PNG 直接看图 |
+| 单次交付上限 8192 字符 | 由宿主 `tool-result-pruner` 决定；插件把 `inlineLimit`、`pdf_read.maxChars` 与 `pdf_search` 预算都压在这条线下 |
+| 超长 stdout 会被拒绝 | 采集上限 8MB，超了报错而不是交付残缺正文 —— 残缺会导致缺页、页码错位 |
 
-## 开发
+## 开发与架构
 
 ```sh
 npm install
 npm run build      # esbuild → lib/{index,fast,hybrid,fallback}.js
-npm test           # 先 pretest 构建，再 node --test（117 个用例）
-npx tsc --noEmit   # 类型检查
+npm test           # 先 pretest 构建，再 node --test（133 个用例）
+npm run typecheck  # tsc --noEmit
 ```
 
-源码结构上，三个模块各自只做一件事：`src/pages.ts` 管页身份（分隔符、按页切分、页范围解析），`src/args.ts` 管模型边界参数（数字强转、路径解析），`src/engines.ts` 是引擎契约与注册表；工具层与引擎层只通过注册表交汇。
+核心模块边界（含静态架构守卫测试 `tests/host-boundary.test.mjs`）：
 
-辅助脚本：
+- `src/host/`：**宿主防腐层**（`types` / `logger` / `lifecycle` / `tools` / `subprocess` / `shared`），隔离 DSH / cordis 版本演进，业务层零 `HostContext` 依赖。
+- `src/pages.ts`：页身份唯一来源（分隔符、按页切分、页范围解析）。
+- `src/args.ts`：模型边界参数强转与路径解析。
+- `src/config.ts`：工具层配置校验（与入口解耦）。
+- `src/engines.ts` + `src/engines/java-cli.ts`：引擎契约、注册表与 fast/hybrid 共享 CLI 执行链。
+- `src/png.ts`：零依赖纯 TypeScript PNG 编码器。
 
-| 脚本 | 作用 |
-| --- | --- |
-| `scripts/make-fixtures.py` | 生成无文本层的图像页 PDF（Pillow），用于扫描件测试 |
-| `scripts/metrics-distribution.mjs` | 跑样本分布，产出 `docs/metrics-distribution.md` |
-| `scripts/verify-hybrid.mjs` | 拉起 docling 后端并与 fast 对比同一份文件 |
-
-文档：`docs/design.md`（设计与评审修订）、`docs/plan.md`（实施计划）、`docs/acceptance.md`（全部实机数据）、`docs/task.md`（原始任务书）。
+文档：`docs/roadmap-v0.2.md`（v0.2 路线与防腐层设计）、`docs/design.md`（初始设计）、`docs/acceptance.md`（实机数据）、`docs/metrics-distribution.md`（阈值校准）。
 
 ## 致谢
 
-这个插件的转换能力几乎全部来自上游项目，本仓库只做了"给模型用的那一层"：调用编排、质量判定、缓存与按页回读。
+这个插件的转换与渲染能力几乎全部来自上游项目，本仓库只做了"给模型用的那一层"：宿主防腐、调用编排、质量判定、大纲检索、缓存治理与按页回读。
 
 ### OpenDataLoader PDF
 
 - 仓库：[opendataloader-project/opendataloader-pdf](https://github.com/opendataloader-project/opendataloader-pdf)
 - 许可：**Apache-2.0**
-- 用途：`fast` 与 `hybrid` 引擎的转换核心。依赖 npm 包 `@opendataloader/pdf`（内含 `opendataloader-pdf-cli.jar`），复用其导出的 `buildArgs` 生成参数表、`--markdown-page-separator` 生成页分隔符、XY-Cut++ 阅读顺序与表格识别。
-- 说明：转换进程由本插件自己 spawn（不经上游 SDK 的 `convert()`），以便接入 dsh 的取消信号与超时；参数表仍由上游维护，避免版本漂移。
+- 用途：`fast` 与 `hybrid` 引擎的转换核心。依赖 npm 包 `@opendataloader/pdf`（精确锁 `2.5.20`，内含 `opendataloader-pdf-cli.jar`），复用其 `buildArgs` 参数表、页分隔符、XY-Cut++ 阅读顺序与表格识别。
 
 ### pdfium
 
-- npm 包：[`@hyzyla/pdfium`](https://github.com/hyzyla/pdfium)（**MIT**）
+- npm 包：[`@hyzyla/pdfium`](https://github.com/hyzyla/pdfium)（**MIT**，精确锁 `3.0.0`）
 - 底层：[PDFium](https://pdfium.googlesource.com/pdfium/)（**BSD-3-Clause**，Chromium 项目）
-- 用途：`fallback` 引擎。WebAssembly 构建，无 JVM、无外部进程，用于没有 Java 环境的机器。
+- 用途：`fallback` 文本降级引擎与 `pdf_render` 页面转 PNG 兜底引擎。WebAssembly 构建，无 JVM、无外部进程。
 
 ### docling
 
 - 仓库：[docling-project/docling](https://github.com/docling-project/docling)（**MIT**，IBM Research 发起）
-- 用途：`hybrid` 引擎的后端。通过 docling-serve 兼容接口 `/v1/convert/file` 接收页面图像，返回版式、表格与 OCR 结果。
-
-### 其他
-
-- 设计文档的评审与阈值校准方法，参考了 dsh 自身的 `docs/` 与 `docs/defensive-patterns/`。
-- `docs/metrics-distribution.md` 的英文样本来自 arXiv 公开论文，仅用于本地阈值校准，不随仓库分发。
+- 用途：`hybrid` 引擎的后端，通过 docling-serve 兼容接口 `/v1/convert/file` 提供复杂版式、表格与 OCR 能力。
 
 ## License
 

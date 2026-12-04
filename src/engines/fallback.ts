@@ -2,9 +2,9 @@
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { ENGINE_PRIORITY, EngineError, type Availability, type ConvertRequest, type ConvertResult, type PdfEngine } from '../engines.ts'
-import { PAGE_SEPARATOR, parsePageRange, pageMarker } from '../upstream.ts'
+import { PAGE_SEPARATOR, parsePageRange, pageMarker } from '../pages.ts'
 import { attachEngine } from './attach.ts'
-import type { Ctx } from '../ctx.ts'
+import type { HostContext } from '../host/index.ts'
 
 export const name = 'dsh-plugin-pdf-reader/fallback'
 
@@ -32,7 +32,7 @@ export function resolveFallbackConfig(raw: unknown): FallbackConfig {
 
 /** pdfium 的最小接触面，便于测试注入。 */
 export interface PdfiumPageLike {
-  getText(): Promise<string>
+  getText(): Promise<string> | string
   /** 释放单页资源；不调只影响内存峰值。 */
   close?(): void
 }
@@ -42,7 +42,7 @@ export interface PdfiumDocumentLike {
   destroy(): void
 }
 export interface PdfiumLibraryLike {
-  loadDocument(data: Uint8Array): Promise<PdfiumDocumentLike>
+  loadDocument(data: Uint8Array, password?: string): Promise<PdfiumDocumentLike>
 }
 
 export interface FallbackDeps {
@@ -101,9 +101,13 @@ export function createFallbackEngine(cfg: FallbackConfig, deps: FallbackDeps = {
 
       let document: PdfiumDocumentLike
       try {
-        document = await library.loadDocument(data)
+        document = await library.loadDocument(data, request.password)
       } catch (error) {
-        throw new EngineError('not-pdf', `无法解析为 PDF：${error instanceof Error ? error.message : String(error)}`)
+        const msg = error instanceof Error ? error.message : String(error)
+        if (/password|encrypted/i.test(msg)) {
+          throw new EngineError('encrypted', `PDF 已加密或密码不正确：${msg}`)
+        }
+        throw new EngineError('not-pdf', `无法解析为 PDF：${msg}`)
       }
 
       try {
@@ -120,7 +124,6 @@ export function createFallbackEngine(cfg: FallbackConfig, deps: FallbackDeps = {
             const text = await pageHandle.getText()
             blocks.push(`${pageMarker(page)}\n${text.trim()}`)
           } finally {
-            // 逐页释放：不调只是内存峰值高，destroy() 仍在 finally 里兜底
             pageHandle.close?.()
           }
         }
@@ -133,7 +136,7 @@ export function createFallbackEngine(cfg: FallbackConfig, deps: FallbackDeps = {
   }
 }
 
-export function apply(ctx: Ctx, config: unknown): void {
+export function apply(ctx: HostContext, config: unknown): void {
   const cfg = resolveFallbackConfig(config)
   attachEngine(ctx, () => createFallbackEngine(cfg))
 }

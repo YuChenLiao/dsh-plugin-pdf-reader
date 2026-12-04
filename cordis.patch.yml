@@ -3,24 +3,26 @@
 # ============================================================================
 # 四条装载行：一条工具层 + 三个引擎组件。三个引擎各自独立 config、可单独 disabled。
 #
-# 装载顺序有意义：工具层必须先装载（它提供 ctx.pdfEngines），引擎组件往里注册。
-# 引擎组件也做了短轮询兜底，但不要依赖它。
+# 装载顺序有意义：工具层必须先装载（它提供 pdfEngines 注册表），引擎组件往里注册。
+# 防腐层（src/host/shared.ts）也做了 cordis 根上下文双版本兼容与短轮询兜底。
 #
 # 安装：
-#   dsh plugin --profile memtest add D:/dsh/dsh-plugin-pdf-reader
+#   dsh plugin --profile <profile> add github:YuChenLiao/dsh-plugin-pdf-reader
 # 装完需重启 DSH。
 # ============================================================================
 
 - insert:
-    # 工具层：注册 pdf_ping（后续 pdf_extract / pdf_read），提供 ctx.pdfEngines。
+    # 工具层：注册 pdf_ping / pdf_extract / pdf_read / pdf_search / pdf_render，发布 pdfEngines。
     - id: dsh-plugin-pdf-reader
       name: dsh-plugin-pdf-reader
       config:
         # 入上下文字符上限。硬顶 8192：超过会被 dsh 的 tool-result-pruner
         # 截成"头 4096 + 尾 1024"，中间正文静默消失。
         inlineLimit: 6000
-        # 阶段 2 校准完成前保持 false，verdict 恒为 unknown。
         judgeEnabled: true
+        # 缓存磁盘上限（MB，0 表示不限制）与过期天数（0 表示不过期）
+        maxCacheMB: 200
+        cacheTtlDays: 30
         # javaBinary: java
         # cacheDir: ~/.dsh/pdf-cache
 

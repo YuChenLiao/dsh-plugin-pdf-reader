@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-pdf-reader",
-  "version": "0.0.1",
-  "description": "DSH PDF 读取插件：给模型一个专用 PDF 工具，转换 + 质量量化 + 三档判定，正文按页读；fast / hybrid / fallback 三引擎可独立开关",
+  "version": "0.2.0",
+  "description": "DSH PDF 读取插件：大文件导航检索、按页精读与 PNG 看图兜底、加密支持、三档质量判定与宿主防腐层；fast / hybrid / fallback 三引擎可独立开关",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

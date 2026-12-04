@@ -1,12 +1,13 @@
-/** 结果落盘：sha256 键、handle 寻址、按文件反查的多引擎索引。 */
+/** 结果落盘：sha256 键、handle 寻址、按文件反查的多引擎索引与惰性淘汰治理。 */
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 
 export const HANDLE_LENGTH = 12
 const RECENT_LIMIT = 200
+const HANDLE_DIR_PATTERN = /^[0-9a-f]{12}$/
 
 export interface CacheParams {
   pages?: string
@@ -17,6 +18,8 @@ export interface CacheEntryRef {
   handle: string
   engine: string
   engineVersion: string
+  /** 引擎额外指纹（如 hybrid 的 url + backendArgs），用于防止切参数后错命中旧缓存。 */
+  engineSignature?: string
   params: CacheParams
   pages: number
   chars: number
@@ -29,6 +32,12 @@ export interface FileIndex {
   entries: CacheEntryRef[]
 }
 
+export interface TocItem {
+  page: number
+  level: number
+  title: string
+}
+
 export interface CacheMeta extends CacheEntryRef {
   fileSha256: string
   sourcePath: string
@@ -38,6 +47,10 @@ export interface CacheMeta extends CacheEntryRef {
   pageNumbers: number[]
   /** 正文交付尺寸：含页标记的 body.md 字符数。inline 判定必须用它，不能用剥离标记后的 chars。 */
   bodyChars: number
+  /** 文档结构大纲（按原文页码与标题层级抽取）。 */
+  outline?: TocItem[]
+  /** 空页/纯图页的原文页码列表，用于定向按页 OCR 提示。 */
+  emptyPageNumbers?: number[]
   stats: Record<string, number>
   issues?: string[]
   score?: number
@@ -64,12 +77,7 @@ export function paramsSignature(params: CacheParams): string {
 
 /**
  * 算 handle：内容 + 引擎指纹 + 参数指纹，取前 12 位十六进制。
- * 引擎指纹必须参与：否则换引擎后会命中旧引擎的结果。
- * @param fileSha256 - 文件内容哈希。
- * @param engine - 引擎名。
- * @param engineVersion - 引擎版本。
- * @param params - 转换参数。
- * @returns 12 位 handle，同时是缓存目录名。
+ * 引擎指纹必须参与：否则换引擎或换后端参数后会命中旧结果。
  */
 export function cacheKey(
   fileSha256: string,
@@ -84,11 +92,7 @@ export function cacheKey(
     .slice(0, HANDLE_LENGTH)
 }
 
-/**
- * 流式算文件 sha256。
- * @param path - 文件绝对路径。
- * @returns 十六进制摘要。
- */
+/** 流式算文件 sha256。 */
 export async function sha256File(path: string): Promise<string> {
   const hash = createHash('sha256')
   await new Promise<void>((resolve, reject) => {
@@ -114,7 +118,7 @@ async function readJson<T>(path: string): Promise<T | null> {
 
 let tempCounter = 0
 
-/** 同一路径的读改写串行化：并发 pdf_extract 否则会互相覆盖索引（code review I4）。 */
+/** 同一路径的读改写串行化：并发 pdf_extract 否则会互相覆盖索引。 */
 const writeQueues = new Map<string, Promise<unknown>>()
 
 function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -127,7 +131,6 @@ function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
 async function writeJson(path: string, value: unknown): Promise<void> {
   await mkdir(join(path, '..'), { recursive: true })
   const payload = JSON.stringify(value, null, 2)
-  // 唯一临时名：固定 `${path}.tmp` 会让并发写入互相 rename 掉（code review I4）
   for (let attempt = 0; attempt < 3; attempt += 1) {
     tempCounter += 1
     const tmp = `${path}.${process.pid}.${tempCounter}.tmp`
@@ -143,11 +146,7 @@ async function writeJson(path: string, value: unknown): Promise<void> {
   throw new Error(`无法写入 ${path}：重试 3 次仍失败`)
 }
 
-/**
- * 写入一次转换结果并更新索引。
- * @param cacheDir - 缓存根目录。
- * @param entry - 正文与元数据。
- */
+/** 写入一次转换结果并更新索引（绝不写入密码等敏感输入）。 */
 export async function writeEntry(cacheDir: string, entry: { handle: string; body: string; meta: CacheMeta }): Promise<void> {
   const dir = join(cacheDir, entry.handle)
   await mkdir(dir, { recursive: true })
@@ -165,6 +164,7 @@ export async function writeEntry(cacheDir: string, entry: { handle: string; body
     handle: entry.meta.handle,
     engine: entry.meta.engine,
     engineVersion: entry.meta.engineVersion,
+    ...(entry.meta.engineSignature === undefined ? {} : { engineSignature: entry.meta.engineSignature }),
     params: entry.meta.params,
     pages: entry.meta.pages,
     chars: entry.meta.chars,
@@ -187,33 +187,31 @@ export async function writeEntry(cacheDir: string, entry: { handle: string; body
 
 /**
  * 按文件内容与参数查缓存：命中返回最新一份，**不触发任何引擎探测**。
- * @param cacheDir - 缓存根目录。
- * @param fileSha256 - 文件内容哈希。
- * @param params - 转换参数。
- * @returns 命中的条目；无命中返回 null。
+ * 显式指定 engine 与 engineSignature 时同时校验指纹，防止切换后端参数（如 --force-ocr）后错命中旧条目。
  */
 export async function lookupFile(
   cacheDir: string,
   fileSha256: string,
   params: CacheParams,
   engine?: string,
+  engineSignature?: string,
 ): Promise<CacheEntry | null> {
   const index = await readJson<FileIndex>(fileIndexPath(cacheDir, fileSha256))
   if (index === null) return null
   const signature = paramsSignature(params)
   const matches = index.entries.filter((entry) => paramsSignature(entry.params) === signature
-    && (engine === undefined || entry.engine === engine))
+    && (engine === undefined || entry.engine === engine)
+    && (engineSignature === undefined || (entry.engineSignature ?? '') === engineSignature))
   if (matches.length === 0) return null
   matches.sort((a, b) => (a.cachedAt < b.cachedAt ? 1 : a.cachedAt > b.cachedAt ? -1 : 0))
-  return readEntry(cacheDir, (matches[0] as CacheEntryRef).handle)
+  for (const candidate of matches) {
+    const entry = await readEntry(cacheDir, candidate.handle)
+    if (entry !== null) return entry
+  }
+  return null
 }
 
-/**
- * 按 handle 读缓存。
- * @param cacheDir - 缓存根目录。
- * @param handle - 12 位句柄。
- * @returns 条目；不存在返回 null。
- */
+/** 按 handle 读缓存。 */
 export async function readEntry(cacheDir: string, handle: string): Promise<CacheEntry | null> {
   const dir = join(cacheDir, handle)
   const meta = await readJson<CacheMeta>(join(dir, 'meta.json'))
@@ -223,29 +221,128 @@ export async function readEntry(cacheDir: string, handle: string): Promise<Cache
   return { dir, body, meta }
 }
 
-/**
- * 最近若干 handle，用于"handle 不存在"时给模型可用选项。
- * @param cacheDir - 缓存根目录。
- * @param limit - 条数上限。
- * @returns handle 列表（新到旧）。
- */
+/** 最近若干 handle，用于"handle 不存在"时给模型可用选项。 */
 export async function recentHandles(cacheDir: string, limit = 5): Promise<string[]> {
   const recent = (await readJson<CacheEntryRef[]>(recentPath(cacheDir))) ?? []
   return recent.slice(0, limit).map((entry) => entry.handle)
 }
 
-/** 缓存目录总大小，pdf_ping 展示用。 */
+async function dirSizeBytes(dir: string): Promise<number> {
+  let total = 0
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      total += await dirSizeBytes(full)
+    } else {
+      const info = await stat(full).catch(() => null)
+      total += info?.size ?? 0
+    }
+  }
+  return total
+}
+
+/** 缓存目录总条目数与磁盘占用（含渲染出的页面 PNG）。 */
 export async function cacheSize(cacheDir: string): Promise<{ entries: number; bytes: number }> {
   const dirs = await readdir(cacheDir, { withFileTypes: true }).catch(() => [])
   let entries = 0
   let bytes = 0
   for (const dir of dirs) {
     if (!dir.isDirectory() || dir.name === 'index') continue
-    const meta = await readJson<CacheMeta>(join(cacheDir, dir.name, 'meta.json'))
+    if (!HANDLE_DIR_PATTERN.test(dir.name) && dir.name !== 'renders') continue
+    const full = join(cacheDir, dir.name)
+    if (dir.name === 'renders') {
+      bytes += await dirSizeBytes(full)
+      continue
+    }
+    const meta = await readJson<CacheMeta>(join(full, 'meta.json'))
     if (meta === null) continue
     entries += 1
-    const bodyStat = await stat(join(cacheDir, dir.name, 'body.md')).catch(() => null)
-    bytes += bodyStat?.size ?? 0
+    bytes += await dirSizeBytes(full)
   }
   return { entries, bytes }
+}
+
+export interface PruneOptions {
+  /** 磁盘占用上限（MB），0 表示不限制。 */
+  maxCacheMB?: number
+  /** 过期天数，0 表示不过期。 */
+  cacheTtlDays?: number
+  /** 当前刚写入、受保护不被淘汰的 handle。 */
+  keepHandle?: string
+  /** 当前时间（毫秒，供单测注入）。 */
+  nowMs?: number
+}
+
+export interface PruneReport {
+  removedHandles: string[]
+  reclaimedBytes: number
+}
+
+/**
+ * 惰性缓存治理：先按 TTL 清过期条目，再按 cachedAt 从旧到新清理直到体积回到上限以内。
+ */
+export async function pruneCache(cacheDir: string, options: PruneOptions): Promise<PruneReport> {
+  const maxBytes = options.maxCacheMB !== undefined && options.maxCacheMB > 0
+    ? options.maxCacheMB * 1024 * 1024
+    : 0
+  const ttlMs = options.cacheTtlDays !== undefined && options.cacheTtlDays > 0
+    ? options.cacheTtlDays * 24 * 60 * 60 * 1000
+    : 0
+  if (maxBytes === 0 && ttlMs === 0) return { removedHandles: [], reclaimedBytes: 0 }
+
+  const now = options.nowMs ?? Date.now()
+  const dirs = await readdir(cacheDir, { withFileTypes: true }).catch(() => [])
+  const items: Array<{ handle: string; dir: string; cachedAtMs: number; bytes: number }> = []
+
+  for (const dir of dirs) {
+    if (!dir.isDirectory() || !HANDLE_DIR_PATTERN.test(dir.name)) continue
+    const full = join(cacheDir, dir.name)
+    const meta = await readJson<CacheMeta>(join(full, 'meta.json'))
+    const dirStat = await stat(full).catch(() => null)
+    const parsedTime = meta?.cachedAt !== undefined ? Date.parse(meta.cachedAt) : Number.NaN
+    const cachedAtMs = Number.isFinite(parsedTime) ? parsedTime : (dirStat?.mtimeMs ?? 0)
+    const bytes = await dirSizeBytes(full)
+    items.push({ handle: dir.name, dir: full, cachedAtMs, bytes })
+  }
+
+  // 最旧的排前面，便于按 LRU/FIFO 淘汰
+  items.sort((a, b) => a.cachedAtMs - b.cachedAtMs)
+
+  const removed = new Set<string>()
+  let reclaimedBytes = 0
+  let totalBytes = items.reduce((sum, item) => sum + item.bytes, 0)
+
+  const removeItem = async (item: { handle: string; dir: string; bytes: number }): Promise<void> => {
+    if (item.handle === options.keepHandle || removed.has(item.handle)) return
+    await rm(item.dir, { recursive: true, force: true }).catch(() => undefined)
+    removed.add(item.handle)
+    reclaimedBytes += item.bytes
+    totalBytes = Math.max(0, totalBytes - item.bytes)
+  }
+
+  if (ttlMs > 0) {
+    for (const item of items) {
+      if (now - item.cachedAtMs > ttlMs) await removeItem(item)
+    }
+  }
+
+  if (maxBytes > 0 && totalBytes > maxBytes) {
+    for (const item of items) {
+      if (totalBytes <= maxBytes) break
+      await removeItem(item)
+    }
+  }
+
+  if (removed.size > 0) {
+    const recentFile = recentPath(cacheDir)
+    await serialize(recentFile, async () => {
+      const recent = await readJson<CacheEntryRef[]>(recentFile)
+      if (recent === null) return
+      const filtered = recent.filter((entry) => !removed.has(entry.handle))
+      if (filtered.length !== recent.length) await writeJson(recentFile, filtered)
+    })
+  }
+
+  return { removedHandles: [...removed], reclaimedBytes }
 }

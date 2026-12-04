@@ -1,21 +1,34 @@
-/** `pdf_ping`：阶段 0 的装载存在证明，之后升格为环境体检。 */
+/** `pdf_ping`：环境与缓存体检。业务模块，不接触原始 HostContext。 */
 import type { EngineRegistry } from '../engines.ts'
 import { detectJava } from '../probe/java.ts'
-import type { Ctx, ToolDefinitionLike } from '../ctx.ts'
+import { cacheSize } from '../cache.ts'
+import { expandHome } from '../args.ts'
+import type { ProcessRunner } from '../host/subprocess.ts'
+import { textBlock } from '../host/tools.ts'
+import type { HostToolDefinition } from '../host/types.ts'
 
 export interface PingDeps {
-  ctx: Ctx
+  runner?: ProcessRunner
   registry: EngineRegistry
   javaBinary: string
+  cacheDir?: string
+  maxCacheMB?: number
 }
 
 export interface PingValue {
   pong: true
   java: { ok: boolean; binary: string; version?: number; reason?: string }
   engines: Array<{ name: string; priority: number; version: string; ok: boolean; explicitOnly?: boolean; reason?: string }>
+  cache?: { dir: string; entries: number; bytes: number; maxCacheMB?: number }
 }
 
-export function createPingTool(deps: PingDeps): ToolDefinitionLike {
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function createPingTool(deps: PingDeps): HostToolDefinition {
   const schema = {
     type: 'object',
     properties: {
@@ -45,13 +58,23 @@ export function createPingTool(deps: PingDeps): ToolDefinitionLike {
           required: ['name', 'priority', 'version', 'ok'],
         },
       },
+      cache: {
+        type: 'object',
+        properties: {
+          dir: { type: 'string' },
+          entries: { type: 'number' },
+          bytes: { type: 'number' },
+          maxCacheMB: { type: 'number' },
+        },
+        required: ['dir', 'entries', 'bytes'],
+      },
     },
     required: ['pong', 'java', 'engines'],
   }
 
   return {
     name: 'pdf_ping',
-    description: 'PDF 插件自检：返回本机 Java 探测结果与各引擎可用性。用于排查"为什么没走预期引擎"。',
+    description: 'PDF 插件自检：返回本机 Java 探测结果、各引擎可用性与缓存占用。用于排查"为什么没走预期引擎"。',
     parameters: { type: 'object', properties: {}, required: [] },
     output: {
       schema,
@@ -60,15 +83,21 @@ export function createPingTool(deps: PingDeps): ToolDefinitionLike {
         const java = value.java.ok
           ? `java=${value.java.version ?? '?'} (${value.java.binary})`
           : `java=不可用（${value.java.reason ?? '未知原因'}）`
-        // 只列真正注册过的引擎，不列静态优先级表：否则模型会以为被禁用的引擎也在候选里
         const engines = value.engines
           .map((engine) => `${engine.name}${engine.explicitOnly === true ? '(按需)' : ''}:${engine.ok ? 'ok' : `关闭（${engine.reason ?? '不可用'}）`}`)
           .join(' · ')
-        return [{ type: 'text', text: `pong · ${java}\n引擎: ${engines || '(无)'}` }]
+        const lines = [`pong · ${java}`, `引擎: ${engines || '(无)'}`]
+        if (value.cache !== undefined) {
+          const limit = value.cache.maxCacheMB !== undefined && value.cache.maxCacheMB > 0
+            ? ` / 上限 ${value.cache.maxCacheMB} MB`
+            : ''
+          lines.push(`缓存: ${value.cache.entries} 条 · ${formatBytes(value.cache.bytes)}${limit}`)
+        }
+        return textBlock(lines.join('\n'))
       },
     },
     async execute(_args, exec) {
-      const java = await detectJava(deps.ctx, deps.javaBinary, exec.signal)
+      const java = await detectJava(deps.runner, deps.javaBinary, exec.signal)
       const engines = await deps.registry.probe(exec.signal)
       const value: PingValue = {
         pong: true,
@@ -86,6 +115,16 @@ export function createPingTool(deps: PingDeps): ToolDefinitionLike {
           ...(engine.explicitOnly ? { explicitOnly: true } : {}),
           ...(engine.reason === undefined ? {} : { reason: engine.reason }),
         })),
+      }
+      if (deps.cacheDir !== undefined) {
+        const dir = expandHome(deps.cacheDir)
+        const stats = await cacheSize(dir)
+        value.cache = {
+          dir,
+          entries: stats.entries,
+          bytes: stats.bytes,
+          ...(deps.maxCacheMB === undefined ? {} : { maxCacheMB: deps.maxCacheMB }),
+        }
       }
       return value
     },

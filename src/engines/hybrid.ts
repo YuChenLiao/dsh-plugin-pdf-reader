@@ -5,18 +5,18 @@
  * - 后端由用户 `pip install "opendataloader-pdf[hybrid]"` 提供，插件不代装；
  * - 首次启动会下载数百 MB 模型，因此**启动在后台进行**，期间 `available()` 报"初始化中"，
  *   选择链落回 fast，用户不会为一次调用等几分钟；
- * - 后端健康后本引擎优先级最高（10），此后所有转换都走它。
+ * - 后端仅接受显式调用（`explicitOnly: true`），不进入自动链。
  */
 import { connect } from 'node:net'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
-import { dirname as pathDirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { dirname as pathDirname, join } from 'node:path'
 import { detectJava } from '../probe/java.ts'
-import { runProcess, type RunResult, type RunSpec } from '../proc.ts'
-import { buildConvertArgv, classifyFailure, resolveJarPath, UPSTREAM_VERSION } from '../upstream.ts'
+import { createProcessRunner, type HostContext, type ProcessRunner, type RunResult, type RunSpec } from '../host/index.ts'
+import { resolveJarPath, UPSTREAM_VERSION } from '../upstream.ts'
 import { ENGINE_PRIORITY, EngineError, type Availability, type ConvertRequest, type ConvertResult, type PdfEngine } from '../engines.ts'
 import { expandHome } from '../args.ts'
 import { attachEngine } from './attach.ts'
-import type { Ctx } from '../ctx.ts'
+import { javaCliConvert } from './java-cli.ts'
 
 export const name = 'dsh-plugin-pdf-reader/hybrid'
 
@@ -97,10 +97,6 @@ export function backendUrlOf(cfg: HybridConfig): string {
 
 /**
  * TCP 探活：不依赖后端暴露的具体健康检查端点，端口通就算就绪。
- * @param host - 主机。
- * @param port - 端口。
- * @param timeoutMs - 连接超时。
- * @returns 是否可建立连接。
  */
 export function probePort(host: string, port: number, timeoutMs: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -138,13 +134,18 @@ export interface HybridDeps {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms) })
 
-export function createHybridEngine(ctx: Ctx, cfg: HybridConfig, deps: HybridDeps = {}): PdfEngine {
+export function createHybridEngine(runner: ProcessRunner | undefined, cfg: HybridConfig, deps: HybridDeps = {}): PdfEngine {
+  const activeRunner = runner ?? createProcessRunner()
   const jarOf = deps.jarOf ?? resolveJarPath
-  const run = deps.run ?? ((spec: RunSpec) => runProcess(ctx, spec))
+  const run = deps.run ?? ((spec: RunSpec) => activeRunner.run(spec))
   const probe = deps.probe ?? probePort
   const sleep = deps.sleep ?? defaultSleep
   const stateFile = deps.stateFile ?? join(expandHome(cfg.cacheDir), '.hybrid-state.json')
-  const startBackend = deps.startBackend ?? ((config: HybridConfig) => spawnBackend(ctx, config))
+  const startBackend = deps.startBackend ?? ((config: HybridConfig) => activeRunner.spawnDetached({
+    argv: backendArgv(config),
+    cwd: process.cwd(),
+    graceMs: 10_000,
+  }))
 
   let backend: { stop(): void } | null = null
   let starting: Promise<boolean> | null = null
@@ -206,22 +207,20 @@ export function createHybridEngine(ctx: Ctx, cfg: HybridConfig, deps: HybridDeps
     // 实测 8–10s/页（扫描件 + OCR 约 25s/页）：只接受显式调用，不进自动链
     explicitOnly: true,
     version: UPSTREAM_VERSION,
-    // 换了后端参数（例如开 --force-ocr）就该是另一份缓存（code review I2）
+    // 换了后端参数（例如开 --force-ocr）就该是另一份缓存
     cacheSignature: JSON.stringify({ url: backendUrlOf(cfg), args: cfg.backendArgs }),
     async available(signal, allowStart = true): Promise<Availability> {
       if (!cfg.enabled) return { ok: false, reason: '组件已关闭（默认关闭）' }
       if (!cfg.acceptModelDownload) return { ok: false, reason: '未同意模型下载' }
       if (jarOf() === null) return { ok: false, reason: `未安装 @opendataloader/pdf@${UPSTREAM_VERSION}` }
-      const java = await detectJava(ctx, cfg.javaBinary, signal)
+      const java = await detectJava(activeRunner, cfg.javaBinary, signal)
       if (!java.ok) return { ok: false, reason: java.reason ?? 'Java 不可用' }
 
       const { host, port } = target()
       if (await probe(host, port, cfg.healthTimeoutMs)) return { ok: true }
       if (!allowStart) {
-        // 只想判断「能不能用」时不启动服务：为了一句建议去拉起 1.3GB 后端不值得
         return { ok: false, reason: 'docling 后端未启动' }
       }
-      // 后端没起来：触发一次后台启动，本次仍判不可用，让调用先走 fast
       void ensureBackend().catch(() => false)
       return { ok: false, reason: 'docling 后端未就绪（已在后台启动，首次需下载模型；状态见 ~/.dsh/pdf-cache/.hybrid-state.json）' }
     },
@@ -230,38 +229,25 @@ export function createHybridEngine(ctx: Ctx, cfg: HybridConfig, deps: HybridDeps
       if (jar === null) throw new EngineError('unavailable', `未安装 @opendataloader/pdf@${UPSTREAM_VERSION}`)
       const { host, port } = target()
       if (!(await probe(host, port, cfg.healthTimeoutMs))) {
-        void ensureBackend()
+        void ensureBackend().catch(() => false)
         throw new EngineError('initializing', 'docling 后端还在初始化（首次需下载模型）。稍后重试，或先让 fast 引擎处理。')
       }
 
-      // 与 fast 引擎一致：相对路径必须先绝对化，否则会被 cwd 二次拼接
-      const input = isAbsolute(request.absPath) ? request.absPath : resolvePath(request.absPath)
-      const result = await run({
-        argv: buildConvertArgv(cfg.javaBinary, jar, {
-          input,
-          ...(request.pages === undefined ? {} : { pages: request.pages }),
-          extra: { hybrid: 'docling-fast', hybridUrl: backendUrlOf(cfg), hybridTimeout: String(cfg.timeoutMs) },
-        }),
-        cwd: pathDirname(input),
+      return javaCliConvert({
+        engine: 'hybrid',
+        javaBinary: cfg.javaBinary,
+        jarPath: jar,
         timeoutMs: cfg.timeoutMs,
-        signal: request.signal,
         graceMs: 10_000,
+        request,
+        run,
+        extraArgs: {
+          hybrid: 'docling-fast',
+          hybridUrl: backendUrlOf(cfg),
+          hybridTimeout: String(cfg.timeoutMs),
+        },
       })
-
-      if (result.aborted) throw new EngineError('aborted', '转换被取消')
-      if (result.timedOut) throw new EngineError('timeout', `hybrid 引擎转换超时（${cfg.timeoutMs}ms）`)
-      if (result.code !== 0) {
-        const failure = classifyFailure(result)
-        throw new EngineError(failure.kind, failure.message)
-      }
-      // 采集窗口溢出会丢掉 stdout 开头：正文缺页、页码错位，不能当成功结果交付
-      if (result.stdoutLossy === true) {
-        throw new EngineError('engine-error', 'hybrid 引擎输出超过采集上限，开头已丢失；请用 pages 分段提取')
-      }
-      if (result.stdout.trim() === '') throw new EngineError('engine-error', '转换成功但没有任何输出（疑似扫描件或空文档）')
-      return { markdown: result.stdout, engine: 'hybrid', engineVersion: UPSTREAM_VERSION, degraded: false }
     },
-    /** 注册表在卸载本引擎时调用：停掉自己拉起的后端（code review I3）。 */
     dispose() {
       backend?.stop()
       backend = null
@@ -270,28 +256,9 @@ export function createHybridEngine(ctx: Ctx, cfg: HybridConfig, deps: HybridDeps
   }
 }
 
-/**
- * 后端的启动 argv。
- * @param cfg - hybrid 配置。
- * @returns 可执行文件 + 端口 + 额外参数（如 --force-ocr --ocr-lang ch_sim,en）。
- */
+/** 后端的启动 argv。 */
 export function backendArgv(cfg: HybridConfig): string[] {
   return [cfg.backendBinary, '--port', String(cfg.port), ...cfg.backendArgs]
-}
-
-/** 用 dsh 的 subprocess 服务拉起后端。 */
-function spawnBackend(ctx: Ctx, cfg: HybridConfig): { stop(): void } {
-  const service = ctx.get?.('subprocess') as
-    | { spawn(spec: { argv: readonly string[]; cwd: string; stdio: unknown; graceMs: number }): { terminate(): void } }
-    | undefined
-  if (service === undefined) throw new Error('没有 ctx.subprocess，无法拉起 docling 后端')
-  const handle = service.spawn({
-    argv: backendArgv(cfg),
-    cwd: process.cwd(),
-    stdio: { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit' },
-    graceMs: 10_000,
-  })
-  return { stop: () => handle.terminate() }
 }
 
 /** 读后端状态文件（pdf_ping 与排查用）。 */
@@ -304,9 +271,10 @@ export async function readHybridState(path?: string): Promise<HybridState | null
   }
 }
 
-export function apply(ctx: Ctx, config: unknown): void {
+export function apply(ctx: HostContext, config: unknown): void {
   const cfg = resolveHybridConfig(config)
-  attachEngine(ctx, () => createHybridEngine(ctx, cfg))
+  const runner = createProcessRunner(ctx)
+  attachEngine(ctx, () => createHybridEngine(runner, cfg))
 }
 
 export { resolveJarPath }

@@ -14,6 +14,8 @@ export interface ConvertRequest {
   absPath: string
   /** 页范围，原文语法（如 `1-10`）；省略为全部。 */
   pages?: string
+  /** 加密 PDF 的打开密码（仅内存透传给引擎，绝不落盘或写日志）。 */
+  password?: string
   /** 调用方取消信号。 */
   signal: AbortSignal
 }

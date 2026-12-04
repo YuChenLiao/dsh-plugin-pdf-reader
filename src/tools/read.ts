@@ -1,10 +1,10 @@
 /** `pdf_read`：只读缓存，按页 / 区间取正文，不重新转换。 */
 import { readEntry, recentHandles } from '../cache.ts'
-import { expandHome } from '../args.ts'
+import { asNumber, expandHome } from '../args.ts'
 import { splitPagesWithNumbers, type PageSlice } from '../pages.ts'
-import { asNumber } from '../args.ts'
-import type { PluginConfig } from '../plugin.ts'
-import type { ToolDefinitionLike } from '../ctx.ts'
+import type { PluginConfig } from '../config.ts'
+import { HOST_RESULT_CEILING, HOST_RESULT_SAFE_BUDGET, textBlock } from '../host/tools.ts'
+import type { HostToolDefinition } from '../host/types.ts'
 
 export interface ReadDeps {
   config: PluginConfig
@@ -17,17 +17,14 @@ export interface ReadValue {
   pages: number
   chars: number
   truncated: boolean
-  /** 单页内被截断时，下一次该用的 offset。 */
+  /** 截断时，下一次续读应传入的 offset。 */
   next_offset?: number
   remaining_from?: number
   remaining_to?: number
   content: string
 }
 
-const DEFAULT_MAX_CHARS = 20_000
-/** 与 tool-result-pruner 的 8192 对齐：默认一次别超过它，否则中段会被裁掉。 */
-const SAFE_MAX_CHARS = 8_000
-/** handle 是 12 位十六进制；不做校验就能被 `../../x` 穿越出缓存目录（code review I5）。 */
+/** handle 是 12 位十六进制；不做校验就能被 `../../x` 穿越出缓存目录。 */
 const HANDLE_PATTERN = /^[0-9a-f]{12}$/
 
 const schema = {
@@ -47,15 +44,31 @@ const schema = {
   required: ['handle', 'from_page', 'to_page', 'pages', 'chars', 'truncated', 'content'],
 }
 
+/**
+ * 按换行边界截断文本：尽量不在英文词或 Markdown 表格行中间硬劈，
+ * 同时保证返回的 nextOffset = offset + slice.length 无缝续读。
+ */
+export function sliceAtLineBoundary(text: string, offset: number, maxChars: number): { slice: string; truncated: boolean; nextOffset?: number } {
+  if (offset >= text.length) return { slice: '', truncated: false }
+  const hardEnd = Math.min(text.length, offset + maxChars)
+  if (hardEnd >= text.length) return { slice: text.slice(offset), truncated: false }
+
+  // 在后半段窗口内找最后一个换行符，尽量保持整行与 Markdown 表格完整；整行超长时才硬切
+  const raw = text.slice(offset, hardEnd)
+  const minCut = Math.max(1, Math.floor(raw.length * 0.5))
+  const lastNewline = raw.lastIndexOf('\n')
+  const cutLen = lastNewline >= minCut ? lastNewline + 1 : raw.length
+  const slice = raw.slice(0, cutLen)
+  return {
+    slice,
+    truncated: true,
+    nextOffset: offset + slice.length,
+  }
+}
 
 /**
  * 按原始页码挑出要交付的页。
- *
- * 页码来自页标记本身，不是数组下标：`--pages 5-8` 提取的正文里第一条是 `PAGE 5`，
- * 它的下标是 0。按位置重编号会把第 5 页标成第 1 页（code review C1）。
- * @param slices - 带原始页码的页。
- * @param request - 页码或页区间（原文页码）。
- * @returns 命中的页与请求的范围；范围越界时抛错而不是悄悄夹取。
+ * 页码来自页标记本身，不是数组下标；范围越界时抛错而不是悄悄夹取。
  */
 export function selectPages(slices: PageSlice[], request: { page?: number; pageStart?: number; pageEnd?: number }): {
   picked: PageSlice[]
@@ -90,10 +103,10 @@ export function selectPages(slices: PageSlice[], request: { page?: number; pageS
   return { picked, from, to, available }
 }
 
-export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
+export function createReadTool(deps: ReadDeps): HostToolDefinition {
   return {
     name: 'pdf_read',
-    description: '按 handle 读取 pdf_extract 已转换正文的指定页或页区间（页码是原文页码）。不重新转换；超出 maxChars 时截断并给出续读方式。',
+    description: '按 handle 读取 pdf_extract 已转换正文的指定页或页区间（页码是原文页码）。不重新转换；超出 maxChars 时按行边界截断并给出续读 offset。',
     parameters: {
       type: 'object',
       properties: {
@@ -101,8 +114,8 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
         page: { type: 'number', description: '单页页码（原文页码）' },
         pageStart: { type: 'number', description: '区间起始页（原文页码），配合 pageEnd 使用' },
         pageEnd: { type: 'number', description: '区间结束页（含，原文页码）' },
-        maxChars: { type: 'number', description: '返回字符上限，默认 8000（再高会被 dsh 的 pruner 裁剪）' },
-        offset: { type: 'number', description: '从所选范围的第几个字符开始返回，默认 0；单页截断后用 next_offset 续读' },
+        maxChars: { type: 'number', description: `返回字符上限，默认 ${HOST_RESULT_SAFE_BUDGET}；硬顶 ${HOST_RESULT_CEILING}（超过会被 dsh 的 pruner 裁剪）` },
+        offset: { type: 'number', description: '从所选范围的第几个字符开始返回，默认 0；截断后用 next_offset 续读' },
       },
       required: ['handle'],
     },
@@ -118,7 +131,7 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
             ? `\n[已截断：本页还有内容，用 offset=${value.next_offset} 续读]`
             : `\n[已截断：只返回了区间开头，用 offset=${value.chars} 续读同一区间]`
         }
-        return [{ type: 'text', text: `${head}\n\n${value.content}${tail}` }]
+        return textBlock(`${head}\n\n${value.content}${tail}`)
       },
     },
     async execute(rawArgs) {
@@ -134,6 +147,11 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
       if (handle === '') throw new Error('handle 必填')
       if (!HANDLE_PATTERN.test(handle)) throw new Error(`handle "${handle}" 格式不对：应为 12 位十六进制（pdf_extract 返回的值）`)
 
+      const requestedMax = asNumber(args.maxChars)
+      if (requestedMax !== undefined && requestedMax > HOST_RESULT_CEILING) {
+        throw new Error(`maxChars 上限是 ${HOST_RESULT_CEILING} 字符：超过它会被 dsh 的 tool-result-pruner 截成"头+尾"并静默跳过中段`)
+      }
+
       const cacheDir = expandHome(deps.config.cacheDir)
       const entry = await readEntry(cacheDir, handle)
       if (entry === null) {
@@ -143,16 +161,14 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
       }
 
       const slices = splitPagesWithNumbers(entry.body)
-      // 旧缓存没有 pageNumbers，按出现顺序回退（并如实反映出来）
       const known = entry.meta.pageNumbers
       const numbered = known !== undefined && known.length === slices.length
         ? slices.map((slice, index) => ({ page: known[index] as number, text: slice.text }))
         : slices
 
-      const requestedMax = asNumber(args.maxChars)
       const maxChars = requestedMax !== undefined && requestedMax > 0
         ? Math.trunc(requestedMax)
-        : Math.min(deps.config.inlineLimit > 0 ? deps.config.inlineLimit : DEFAULT_MAX_CHARS, SAFE_MAX_CHARS)
+        : Math.min(deps.config.inlineLimit > 0 ? deps.config.inlineLimit : HOST_RESULT_SAFE_BUDGET, HOST_RESULT_SAFE_BUDGET)
 
       const selection = selectPages(numbered, {
         ...(asNumber(args.page) === undefined ? {} : { page: asNumber(args.page) as number }),
@@ -160,11 +176,9 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
         ...(asNumber(args.pageEnd) === undefined ? {} : { pageEnd: asNumber(args.pageEnd) as number }),
       })
 
-      // 拼成整段再切片：单页比 maxChars 长时，没有 offset 就只能重复读同一段开头
       const joined = selection.picked.map((slice) => `<!-- PAGE ${slice.page} -->\n${slice.text.trim()}`).join('\n')
       const offset = Math.max(0, Math.trunc(asNumber(args.offset) ?? 0))
-      const slice = joined.slice(offset, offset + maxChars)
-      const truncated = offset + slice.length < joined.length
+      const { slice, truncated, nextOffset } = sliceAtLineBoundary(joined, offset, maxChars)
 
       const value: ReadValue = {
         handle,
@@ -175,9 +189,8 @@ export function createReadTool(deps: ReadDeps): ToolDefinitionLike {
         truncated,
         content: slice,
       }
-      if (truncated) {
-        // 始终给 offset，而不是"剩余页"：区间内被切开时，重读同一区间只会拿到同样的开头
-        value.next_offset = offset + slice.length
+      if (truncated && nextOffset !== undefined) {
+        value.next_offset = nextOffset
       }
       return value
     },
