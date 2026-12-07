@@ -19,11 +19,28 @@ export function asNumber(value: unknown): number | undefined {
   return undefined
 }
 
-/** `~` 展开，优先 DSH_HOME。 */
+/**
+ * 展开 `~`。
+ *
+ * `~/.dsh/...` 是「DSH 数据目录」的约定写法，映射到 `DSH_HOME`（宿主已把
+ * DSH_HOME 设成 `<用户目录>/.dsh` 时，旧实现会拼出 `<...>/.dsh/.dsh/pdf-cache`
+ * 这种叠层路径）。其余 `~/...` 按操作系统用户目录展开。
+ * @param input - 可能以 `~` 开头的路径。
+ * @returns 绝对路径。
+ */
 export function expandHome(input: string): string {
   if (!input.startsWith('~')) return resolvePath(input)
-  const home = process.env.DSH_HOME ?? homedir()
-  return resolvePath(`${home}${input.slice(1)}`)
+  const rest = input.slice(1).replace(/\\/g, '/')
+  const dshPrefix = '/.dsh'
+  if (rest === dshPrefix || rest.startsWith(`${dshPrefix}/`)) {
+    const dshHome = process.env.DSH_HOME
+    const base = dshHome !== undefined && dshHome.trim() !== ''
+      ? dshHome
+      : resolvePath(homedir(), '.dsh')
+    const tail = rest.slice(dshPrefix.length)
+    return resolvePath(`${base}${tail}`)
+  }
+  return resolvePath(`${homedir()}${rest}`)
 }
 
 /** 输入路径：绝对路径、工作区相对路径，或 `~` 开头。 */

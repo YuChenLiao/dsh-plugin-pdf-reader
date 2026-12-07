@@ -2,7 +2,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 
 export const HANDLE_LENGTH = 12
@@ -63,12 +62,7 @@ export interface CacheEntry {
   meta: CacheMeta
 }
 
-/** `~` 展开，与宿主一致优先 DSH_HOME。 */
-export function expandHome(input: string): string {
-  if (!input.startsWith('~')) return resolvePath(input)
-  const home = process.env.DSH_HOME ?? homedir()
-  return resolvePath(`${home}${input.slice(1)}`)
-}
+export { expandHome } from './args.ts'
 
 /** 稳定序列化参数：键序固定，避免同样参数算出不同签名。 */
 export function paramsSignature(params: CacheParams): string {

@@ -21,6 +21,7 @@
 - 新增 GitHub Actions CI（Ubuntu + Windows × Node 22/24，含 `tsc`、单测与 `lib/` 一致性校验）。
 
 ### 修复与打磨
+- 修复 `~/.dsh/...` 路径在 `DSH_HOME` 已指向 `<用户目录>/.dsh` 时被拼成 `<...>/.dsh/.dsh/...` 的叠层问题：现在 `~/.dsh` 前缀统一映射到 `DSH_HOME`，其余 `~/...` 按系统用户目录展开（并合并了 `args.ts` / `cache.ts` 两处重复实现）。
 - 修复 `lookupFile` 漏比对 `engineSignature` 的缓存盲区：hybrid 切换 `backendArgs`（如开启 `--force-ocr`）后不再错命中旧缓存。
 - `pdf_read` 补齐 `maxChars` 8192 硬顶校验、安全默认值收紧到 `7600`；`offset` 截断改为尽量对齐换行边界，不再劈碎英文词或 Markdown 表格行。
 
