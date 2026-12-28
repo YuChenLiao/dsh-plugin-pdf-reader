@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { backendArgv, backendUrlOf, createHybridEngine, probePort, readHybridState, resolveHybridConfig } from '../lib/hybrid.js'
 
 const JAR = 'C:/x/lib/opendataloader-pdf-cli.jar'
@@ -72,7 +72,8 @@ test('后端不通时 available 判不可用并在后台触发一次启动', asy
 
 test('后端通时 convert 透传 hybrid 参数', async () => {
   const { engine, seen } = engineWith()
-  const result = await engine.convert({ absPath: 'D:/docs/a.pdf', signal: new AbortController().signal })
+  const absPdf = resolve(tmpdir(), 'docs', 'a.pdf')
+  const result = await engine.convert({ absPath: absPdf, signal: new AbortController().signal })
   assert.equal(result.engine, 'hybrid')
   assert.equal(result.degraded, false)
   const argv = seen.runs[0].argv
@@ -80,7 +81,7 @@ test('后端通时 convert 透传 hybrid 参数', async () => {
   assert.ok(argv.includes('docling-fast'))
   assert.ok(argv.includes('--hybrid-url'))
   assert.ok(argv.includes('http://127.0.0.1:5002'))
-  assert.equal(seen.runs[0].cwd, 'D:/docs')
+  assert.equal(seen.runs[0].cwd, dirname(absPdf))
 })
 
 test('后端不通时 convert 抛 initializing 而不是崩溃', async () => {

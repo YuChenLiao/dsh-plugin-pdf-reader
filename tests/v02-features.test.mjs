@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   cacheKey,
   CONFIG_DEFAULTS,
@@ -390,20 +390,23 @@ test('pdf_render 真实 @hyzyla/pdfium WASM 集成验证（若样本存在）', 
 test('expandHome 把 ~/.dsh 映射到 DSH_HOME，不产生 .dsh/.dsh 叠层', () => {
   const saved = process.env.DSH_HOME
   try {
-    process.env.DSH_HOME = 'C:\\Users\\LYC\\.dsh'
-    assert.equal(expandHome('~/.dsh/pdf-cache'), join('C:\\Users\\LYC\\.dsh', 'pdf-cache'))
-    assert.equal(expandHome('~/.dsh'), 'C:\\Users\\LYC\\.dsh')
+    const dshWithDot = resolve(tmpdir(), 'mock-user', '.dsh')
+    process.env.DSH_HOME = dshWithDot
+    assert.equal(expandHome('~/.dsh/pdf-cache'), join(dshWithDot, 'pdf-cache'))
+    assert.equal(expandHome('~/.dsh'), dshWithDot)
 
     // 自定义 DSH_HOME（不以 .dsh 结尾）时同样映射到它下面
-    process.env.DSH_HOME = 'D:/dshtest'
-    assert.equal(expandHome('~/.dsh/pdf-cache'), join('D:\\dshtest', 'pdf-cache'))
+    const customDsh = resolve(tmpdir(), 'dshtest')
+    process.env.DSH_HOME = customDsh.replace(/\\/g, '/')
+    assert.equal(expandHome('~/.dsh/pdf-cache'), join(customDsh, 'pdf-cache'))
 
     // 非 .dsh 前缀仍按操作系统用户目录展开
     const homeDir = homedir()
     assert.equal(expandHome('~/documents/a.pdf'), join(homeDir, 'documents', 'a.pdf'))
 
     // 绝对路径原样解析
-    assert.equal(expandHome('D:/x/y.pdf'), 'D:\\x\\y.pdf')
+    const absPdf = resolve(tmpdir(), 'x', 'y.pdf')
+    assert.equal(expandHome(absPdf.replace(/\\/g, '/')), absPdf)
 
     // 未设置 DSH_HOME 时回落到 <用户目录>/.dsh
     delete process.env.DSH_HOME

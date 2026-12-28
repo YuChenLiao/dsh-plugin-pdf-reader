@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { dirname, resolve } from 'node:path'
 import { buildConvertArgv, classifyFailure, createFastEngine, PAGE_SEPARATOR, resolveFastConfig, UPSTREAM_VERSION } from '../lib/fast.js'
 
 const JAR = 'C:/x/lib/opendataloader-pdf-cli.jar'
@@ -51,12 +53,13 @@ test('convert 成功时返回 stdout 与引擎指纹', async () => {
     resolveFastConfig({}),
     { jarOf: () => JAR, run: async (spec) => { seen.push(spec); return { code: 0, stdout: '<!-- PAGE 1 -->\n\n# 标题', stderr: '', timedOut: false, aborted: false } } },
   )
-  const result = await engine.convert({ absPath: 'D:/a/b.pdf', signal: new AbortController().signal })
+  const absPdf = resolve(tmpdir(), 'a', 'b.pdf')
+  const result = await engine.convert({ absPath: absPdf, signal: new AbortController().signal })
   assert.equal(result.engine, 'fast')
   assert.equal(result.engineVersion, UPSTREAM_VERSION)
   assert.equal(result.degraded, false)
   assert.match(result.markdown, /# 标题/)
-  assert.equal(seen[0].cwd, 'D:/a')
+  assert.equal(seen[0].cwd, dirname(absPdf))
 })
 
 test('convert 在 abort 时以 aborted 拒绝', async () => {
