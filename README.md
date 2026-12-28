@@ -27,6 +27,7 @@
 
 | 插件版本 | 实测 DSH 基线 | Node.js | 主要变化 |
 | --- | --- | --- | --- |
+| `v0.2.1` | `0.2.2-rc.1` ～ `0.4.0-rc.1`（Cordis `4.0` ～ `4.3`） | `^22.19.0 \|\| >=24` | 接入会话级 `workingDirectory`、预取消短路、无损 JSON 规整、只读工具并发安全标记、`engines.dsh` 与桌面端安装说明 |
 | `v0.2.0` | `0.2.2-rc.1`（并兼容 cordis 4.2 `0.2.3-alpha`） | `^22.19.0 \|\| >=24` | 宿主防腐层、`pdf_search`、大文件 TOC、`pdf_render`、加密 PDF、缓存治理 |
 | `v0.1.x` | `0.2.2-rc.1` | `^22.19.0 \|\| >=24` | 纯文本读取基线（`pdf_ping` / `pdf_extract` / `pdf_read`） |
 
@@ -41,7 +42,9 @@ dsh plugin --profile <profile> add github:YuChenLiao/dsh-plugin-pdf-reader
 dsh --profile <profile> --dump-config | grep pdf-reader   # 确认四条装载行
 ```
 
-`<profile>` 用你实际运行的那个：桌面应用默认是 `desktop`，也可以先用独立 profile（如 `memtest`）试。
+`<profile>` 用你实际运行的非桌面 profile（如 `web`、`tui` 或独立测试 profile `memtest`）。
+
+> **DSH `0.4+` 桌面端说明**：`desktop` profile 已由 Electron 桌面应用独占管理，普通 CLI 执行 `dsh plugin --profile desktop ...` 或 `dsh --profile desktop --dump-config` 会被拒绝。桌面端请优先通过内置**插件管理器 UI**安装（或先完全退出桌面应用，再使用桌面端自带的 `dsh` CLI）。
 
 装完**重启 DSH**。
 

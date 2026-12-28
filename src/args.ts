@@ -43,8 +43,9 @@ export function expandHome(input: string): string {
   return resolvePath(`${homedir()}${rest}`)
 }
 
-/** 输入路径：绝对路径、工作区相对路径，或 `~` 开头。 */
-export function resolveInputPath(input: string): string {
+/** 输入路径：绝对路径、工作区相对路径（优先按会话 workingDirectory 解析），或 `~` 开头。 */
+export function resolveInputPath(input: string, cwd?: string): string {
   if (input.startsWith('~')) return expandHome(input)
-  return isAbsolute(input) ? input : resolvePath(process.cwd(), input)
+  const base = cwd !== undefined && cwd.trim() !== '' ? cwd : process.cwd()
+  return isAbsolute(input) ? input : resolvePath(base, input)
 }

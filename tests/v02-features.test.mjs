@@ -413,3 +413,52 @@ test('expandHome 把 ~/.dsh 映射到 DSH_HOME，不产生 .dsh/.dsh 叠层', ()
     else process.env.DSH_HOME = saved
   }
 })
+
+test('pdf_extract 与 pdf_render 对相对路径优先使用会话级 resolveWorkingDir，不影响绝对路径与 ~ 路径', async () => {
+  const wsDir = await mkdtemp(join(tmpdir(), 'pdfwd-ws-'))
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pdfwd-cache-'))
+  const target = join(wsDir, 'sub', 'demo.pdf')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(join(wsDir, 'sub'), { recursive: true })
+  await writeFile(target, 'ws-pdf')
+
+  const agent = { session: { id: 'sess-1' } }
+  const resolveWorkingDir = (a) => (a === agent ? wsDir : undefined)
+
+  let extractedPath = null
+  const registry = createEngineRegistry()
+  registry.register({
+    name: 'fast',
+    priority: 20,
+    version: '2.5.20',
+    async available() { return { ok: true } },
+    async convert(req) {
+      extractedPath = req.absPath
+      return { markdown: page(1, '来自工作区相对路径。'), engine: 'fast', engineVersion: '2.5.20', degraded: false }
+    },
+  })
+
+  const extractTool = createExtractTool({ registry, config: { ...CONFIG_DEFAULTS, cacheDir }, resolveWorkingDir })
+  await extractTool.execute({ path: 'sub/demo.pdf' }, { signal: new AbortController().signal, agent })
+  assert.equal(extractedPath, target)
+
+  // 绝对路径不受 resolveWorkingDir 影响
+  await extractTool.execute({ path: target, force: true }, { signal: new AbortController().signal, agent })
+  assert.equal(extractedPath, target)
+
+  const fakeLib = async () => ({
+    async loadDocument() {
+      return {
+        getPageCount: () => 1,
+        getPage: () => ({
+          async render() { return { width: 2, height: 2, data: new Uint8Array(2 * 2 * 4).fill(200) } },
+          close() {},
+        }),
+        destroy() {},
+      }
+    },
+  })
+  const renderTool = createRenderTool({ config: { ...CONFIG_DEFAULTS, cacheDir }, resolveWorkingDir, libOf: fakeLib })
+  const rendered = await renderTool.execute({ path: 'sub/demo.pdf', page: 1 }, { signal: new AbortController().signal, agent })
+  assert.equal(rendered.sourcePath, target)
+})

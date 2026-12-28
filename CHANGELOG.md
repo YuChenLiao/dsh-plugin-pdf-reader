@@ -2,6 +2,15 @@
 
 版本约定：在 DSH 高频演进阶段，本插件每 `0.1`（`0.x.0`）为一个大版本里程碑，`0.x.y` 为修复补丁。
 
+## [0.2.1] - 2026-12-28
+
+### DSH 0.4.0-rc.1 适配
+- 新增 `src/host/working-directory.ts` 防腐层，`pdf_extract` / `pdf_render` 的相对路径优先按会话级 `workingDirectory` 服务解析，缺失时回退 `process.cwd()`。
+- 修复 `src/host/subprocess.ts` 在 `spec.signal` 预取消时的语义不一致：调用 `service.spawn` / `node:child_process` 前提前短路返回 `{ aborted: true }`，并兜住 DSH 0.4 `dsh-subprocess-local` 同步抛出 `AbortError` 的竞态。
+- `registerHostTool` 统一对工具 `execute()` 返回值执行 `sanitizeLosslessJson` 规整（剔除 `undefined` 键值、`-0 → 0`、非有限数与循环引用转 `null`）；`extract.ts` 的 `round()` 同步防 `-0` 与非有限数。
+- 为只读工具 `pdf_ping` / `pdf_read` / `pdf_search` 声明 `isConcurrencySafe: () => true`，适配 DSH 0.4 只读工具并行调度。
+- `package.json` 补充 `engines.dsh: ">=0.2.2-rc.1 <0.5.0-0"`；同步更新 `README.md` 与 `cordis.patch.yml` 的 DSH 0.4 兼容基线与 `desktop` profile 安装说明。
+
 ## [0.2.0] - 2026-12-04
 
 ### 架构与宿主兼容（防腐层）

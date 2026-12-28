@@ -11,6 +11,7 @@ import { encodeRgbaToPng } from '../png.ts'
 import type { PluginConfig } from '../config.ts'
 import { textBlock } from '../host/tools.ts'
 import type { HostToolDefinition } from '../host/types.ts'
+import type { WorkingDirectoryResolver } from '../host/working-directory.ts'
 
 export interface RenderPdfiumPageLike {
   render(options?: { scale?: number; colorSpace?: 'RGBA' | 'Gray' | 'BGRA' }): Promise<{
@@ -33,6 +34,8 @@ export interface RenderPdfiumLibraryLike {
 
 export interface RenderDeps {
   config: PluginConfig
+  /** 可选：按 exec.agent 解析会话级工作目录，拿不到时回退 process.cwd()。 */
+  resolveWorkingDir?: WorkingDirectoryResolver
   /** 测试注入点；默认按需懒加载 @hyzyla/pdfium。 */
   libOf?: () => Promise<RenderPdfiumLibraryLike>
 }
@@ -165,7 +168,7 @@ export function createRenderTool(deps: RenderDeps): HostToolDefinition {
         sourcePath = entry.meta.sourcePath
         outputDir = join(cacheDir, handleInput, 'pages')
       } else {
-        sourcePath = resolveInputPath(pathInput)
+        sourcePath = resolveInputPath(pathInput, deps.resolveWorkingDir?.(exec.agent))
         const info = await stat(sourcePath).catch(() => null)
         if (info === null || !info.isFile()) {
           throw new Error(`文件不存在或不是普通文件：${sourcePath}`)

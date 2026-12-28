@@ -4,7 +4,7 @@
  * 宿主未提供或纯 Node 单测环境自动降级为 `node:child_process`。
  */
 import { spawn as spawnChild } from 'node:child_process'
-import type { HostContext, HostSubprocessService } from './types.ts'
+import type { HostContext, HostSubprocessHandle, HostSubprocessService } from './types.ts'
 
 export interface RunSpec {
   argv: readonly string[]
@@ -102,12 +102,26 @@ export function runProcess(runnerOrCtx: ProcessRunner | HostContext | undefined,
   return createProcessRunner(runnerOrCtx).run(spec)
 }
 
+function isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true
+}
+
 async function runViaService(service: HostSubprocessService, spec: RunSpec): Promise<RunResult> {
+  if (isAborted(spec.signal)) {
+    return {
+      code: null,
+      stdout: '',
+      stderr: '',
+      stdoutLossy: false,
+      timedOut: false,
+      aborted: true,
+    }
+  }
+
   const maxBytes = spec.maxBytes ?? DEFAULT_MAX_BYTES
   const controller = new AbortController()
   const abortOuter = (): void => controller.abort()
-  if (spec.signal?.aborted === true) controller.abort()
-  else spec.signal?.addEventListener('abort', abortOuter, { once: true })
+  spec.signal?.addEventListener('abort', abortOuter, { once: true })
 
   let timedOut = false
   const timer = spec.timeoutMs === undefined ? undefined : setTimeout(() => {
@@ -116,13 +130,28 @@ async function runViaService(service: HostSubprocessService, spec: RunSpec): Pro
   }, spec.timeoutMs)
 
   try {
-    const handle = service.spawn({
-      argv: spec.argv,
-      cwd: spec.cwd,
-      stdio: { stdin: 'ignore', stdout: { maxBytes }, stderr: { maxBytes } },
-      graceMs: spec.graceMs ?? DEFAULT_GRACE_MS,
-      signal: controller.signal,
-    })
+    let handle: HostSubprocessHandle
+    try {
+      handle = service.spawn({
+        argv: spec.argv,
+        cwd: spec.cwd,
+        stdio: { stdin: 'ignore', stdout: { maxBytes }, stderr: { maxBytes } },
+        graceMs: spec.graceMs ?? DEFAULT_GRACE_MS,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      if (isAborted(spec.signal) && error instanceof Error && error.name === 'AbortError') {
+        return {
+          code: null,
+          stdout: '',
+          stderr: '',
+          stdoutLossy: false,
+          timedOut: false,
+          aborted: true,
+        }
+      }
+      throw error
+    }
     let code: number | null = null
     try {
       code = (await handle.done).exitCode
@@ -138,7 +167,7 @@ async function runViaService(service: HostSubprocessService, spec: RunSpec): Pro
       stderr: errRead?.text ?? '',
       stdoutLossy: outRead?.lossy === true,
       timedOut,
-      aborted: spec.signal?.aborted === true,
+      aborted: isAborted(spec.signal),
     }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
@@ -147,6 +176,16 @@ async function runViaService(service: HostSubprocessService, spec: RunSpec): Pro
 }
 
 function runViaChildProcess(spec: RunSpec): Promise<RunResult> {
+  if (spec.signal?.aborted === true) {
+    return Promise.resolve({
+      code: null,
+      stdout: '',
+      stderr: '',
+      stdoutLossy: false,
+      timedOut: false,
+      aborted: true,
+    })
+  }
   return new Promise<RunResult>((resolve) => {
     const child = spawnChild(spec.argv[0] as string, spec.argv.slice(1), {
       cwd: spec.cwd,

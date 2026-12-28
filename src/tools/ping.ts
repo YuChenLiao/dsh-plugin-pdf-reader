@@ -76,6 +76,7 @@ export function createPingTool(deps: PingDeps): HostToolDefinition {
     name: 'pdf_ping',
     description: 'PDF 插件自检：返回本机 Java 探测结果、各引擎可用性与缓存占用。用于排查"为什么没走预期引擎"。',
     parameters: { type: 'object', properties: {}, required: [] },
+    isConcurrencySafe: () => true,
     output: {
       schema,
       render(_args, raw) {

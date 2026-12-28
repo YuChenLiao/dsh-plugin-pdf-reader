@@ -27,10 +27,13 @@ import type { EngineError, EngineName, EngineRegistry } from '../engines.ts'
 import type { PluginConfig } from '../config.ts'
 import { HOST_RESULT_CEILING, textBlock } from '../host/tools.ts'
 import type { HostToolDefinition } from '../host/types.ts'
+import type { WorkingDirectoryResolver } from '../host/working-directory.ts'
 
 export interface ExtractDeps {
   registry: EngineRegistry
   config: PluginConfig
+  /** 可选：按 exec.agent 解析会话级工作目录，拿不到时回退 process.cwd()。 */
+  resolveWorkingDir?: WorkingDirectoryResolver
 }
 
 export interface ExtractValue {
@@ -222,7 +225,7 @@ export function createExtractTool(deps: ExtractDeps): HostToolDefinition {
     async execute(rawArgs, exec) {
       const args = rawArgs as { path?: unknown; pages?: unknown; password?: unknown; inlineLimit?: unknown; force?: unknown; engine?: unknown }
       if (typeof args.path !== 'string' || args.path.trim() === '') throw new Error('path 必填')
-      const absPath = resolveInputPath(args.path)
+      const absPath = resolveInputPath(args.path, deps.resolveWorkingDir?.(exec.agent))
       const info = await stat(absPath).catch(() => null)
       if (info === null || !info.isFile()) throw new Error(`文件不存在或不是普通文件：${absPath}`)
 
@@ -331,7 +334,9 @@ export function createExtractTool(deps: ExtractDeps): HostToolDefinition {
 }
 
 function round(value: number): number {
-  return Math.round(value * 10000) / 10000
+  if (!Number.isFinite(value)) return 0
+  const rounded = Math.round(value * 10000) / 10000
+  return Object.is(rounded, -0) ? 0 : rounded
 }
 
 export { paramsSignature }

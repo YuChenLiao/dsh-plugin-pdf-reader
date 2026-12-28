@@ -63,11 +63,17 @@ export interface HostSubprocessService {
 
 /**
  * DSH 工具内容块：仅使用 text 块。
- * 注意：DSH 请求装配不接受裸 base64 image 块，图片必须落盘并以文件路径交付。
+ * 注：DSH 0.4 已支持通过 attachments 服务传递 image 块；本插件默认以纯文本文件路径交付，
+ * 以保持跨版本最小依赖与零额外权限面。
  */
 export interface HostToolContentBlock {
   type: 'text'
   text: string
+}
+
+export interface HostToolExec {
+  signal: AbortSignal
+  agent?: unknown
 }
 
 export interface HostToolOutput {
@@ -81,7 +87,8 @@ export interface HostToolDefinition {
   description: string
   parameters: Record<string, unknown>
   output: HostToolOutput
-  execute(args: unknown, exec: { signal: AbortSignal }): Promise<unknown>
+  execute(args: unknown, exec: HostToolExec): Promise<unknown>
+  isConcurrencySafe?(args: unknown): boolean
 }
 
 export interface HostToolsService {

@@ -3,12 +3,17 @@ import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import {
+  apply,
+  createWorkingDirectoryResolver,
   HOST_ROOT_SYMBOL,
   provideShared,
+  registerHostTool,
   resetRootFallbackWarning,
   resolveHostRoot,
   resolveHostTools,
   resolveLogger,
+  runProcess,
+  sanitizeLosslessJson,
 } from '../lib/index.js'
 
 test('resolveLogger 支持属性函数、属性对象、ctx.get 三路兜底', () => {
@@ -99,4 +104,154 @@ test('架构守卫：业务模块禁止直接依赖宿主 HostContext 或裸调 
     }
   }
   assert.deepEqual(violations, [], `业务层泄露了宿主耦合：\n${violations.join('\n')}`)
+})
+
+test('createWorkingDirectoryResolver 兼容 workingDirectory 服务并安全降级', () => {
+  const session = { id: 's1' }
+  const agent = { session }
+  const ctx = {
+    get: (name) => (name === 'workingDirectory' ? { get: (s) => (s === session ? 'D:/workspace/demo' : undefined) } : undefined),
+  }
+  const resolve = createWorkingDirectoryResolver(ctx)
+  assert.equal(resolve(agent), 'D:/workspace/demo')
+  assert.equal(resolve({ session: { id: 'other' } }), undefined)
+  assert.equal(resolve({}), undefined)
+  assert.equal(resolve(undefined), undefined)
+
+  // 服务缺失或抛错时均返回 undefined
+  assert.equal(createWorkingDirectoryResolver({ get: () => undefined })(agent), undefined)
+  assert.equal(createWorkingDirectoryResolver({ get: () => { throw new Error('boom') } })(agent), undefined)
+  assert.equal(createWorkingDirectoryResolver({ get: () => ({ get: () => { throw new Error('boom') } }) })(agent), undefined)
+  assert.equal(createWorkingDirectoryResolver(undefined)(agent), undefined)
+})
+
+test('runProcess 预取消信号短路返回 aborted，避免 DSH 0.4 subprocess 同步抛 AbortError', async () => {
+  let spawned = false
+  const ctx = {
+    get: (name) => (name === 'subprocess'
+      ? {
+        spawn() {
+          spawned = true
+          const err = new Error('aborted before spawn')
+          err.name = 'AbortError'
+          throw err
+        },
+      }
+      : undefined),
+  }
+  const controller = new AbortController()
+  controller.abort(new Error('cancelled'))
+  const result = await runProcess(ctx, { argv: ['java', '-version'], cwd: process.cwd(), signal: controller.signal })
+  assert.equal(spawned, false)
+  assert.equal(result.aborted, true)
+  assert.equal(result.timedOut, false)
+  assert.equal(result.code, null)
+  assert.equal(result.stdout, '')
+  assert.equal(result.stderr, '')
+})
+
+test('sanitizeLosslessJson 与 registerHostTool 规整输出为无损 JSON', async () => {
+  const circular = { a: 1 }
+  circular.self = circular
+  const cleaned = sanitizeLosslessJson({
+    keep: 'ok',
+    negZero: -0,
+    nan: Number.NaN,
+    inf: Number.POSITIVE_INFINITY,
+    undef: undefined,
+    fn: () => {},
+    arr: [1, undefined, -0, Number.NEGATIVE_INFINITY],
+    nested: { x: undefined, y: 2 },
+    circular,
+  })
+  assert.deepEqual(cleaned, {
+    keep: 'ok',
+    negZero: 0,
+    nan: null,
+    inf: null,
+    arr: [1, null, 0, null],
+    nested: { y: 2 },
+    circular: { a: 1, self: null },
+  })
+  assert.equal(Object.is(cleaned.negZero, 0), true)
+  assert.equal(Object.is(cleaned.arr[2], 0), true)
+  assert.equal(Object.hasOwn(cleaned, 'undef'), false)
+  assert.equal(Object.hasOwn(cleaned, 'fn'), false)
+
+  const registered = new Map()
+  const ok = registerHostTool(
+    { tools: { register: (def) => { registered.set(def.name, def); return () => {} } } },
+    {
+      name: 'demo_tool',
+      description: 'demo',
+      parameters: { type: 'object', properties: {}, required: [] },
+      output: { schema: { type: 'object' }, render: () => [{ type: 'text', text: 'ok' }] },
+      async execute() {
+        return { n: -0, drop: undefined, bad: Number.NaN, ok: true }
+      },
+    },
+  )
+  assert.equal(ok, true)
+  const out = await registered.get('demo_tool').execute({}, { signal: new AbortController().signal })
+  assert.deepEqual(out, { n: 0, bad: null, ok: true })
+  assert.equal(Object.is(out.n, 0), true)
+  assert.equal(Object.hasOwn(out, 'drop'), false)
+})
+
+function assertDsh04Schema(node, path, violations) {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+    violations.push(`${path} must be a schema object`)
+    return
+  }
+  const allowed = new Set(['type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const', 'description', 'title', 'default', 'examples'])
+  const validTypes = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
+  for (const key of Object.keys(node)) {
+    if (!allowed.has(key)) violations.push(`${path}.${key} is not supported`)
+  }
+  if (node.type !== undefined) {
+    if (typeof node.type !== 'string' || !validTypes.has(node.type)) {
+      violations.push(`${path}.type invalid: ${JSON.stringify(node.type)}`)
+    }
+  }
+  if (node.required !== undefined) {
+    const props = node.properties && typeof node.properties === 'object' ? node.properties : {}
+    for (const key of node.required) {
+      if (!Object.hasOwn(props, key)) violations.push(`${path}.required names missing property "${key}"`)
+    }
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    for (const [k, v] of Object.entries(node.properties)) {
+      assertDsh04Schema(v, `${path}.properties.${k}`, violations)
+    }
+  }
+  if (node.items !== undefined) assertDsh04Schema(node.items, `${path}.items`, violations)
+  if (Array.isArray(node.oneOf)) {
+    node.oneOf.forEach((branch, idx) => assertDsh04Schema(branch, `${path}.oneOf[${idx}]`, violations))
+  }
+}
+
+test('全部 5 个工具满足 DSH 0.4 JSON Schema 子集且只读工具声明并发安全', () => {
+  const registered = new Map()
+  apply({
+    tools: { register: (def) => { registered.set(def.name, def); return () => {} } },
+    get: () => undefined,
+    provide: () => () => {},
+    effect: () => () => {},
+  }, {})
+
+  assert.deepEqual([...registered.keys()].sort(), ['pdf_extract', 'pdf_ping', 'pdf_read', 'pdf_render', 'pdf_search'])
+  const violations = []
+  for (const [name, tool] of registered) {
+    assertDsh04Schema(tool.parameters, `${name}.parameters`, violations)
+    assert.equal(tool.parameters.type, 'object', `${name}.parameters.type must be object`)
+    assertDsh04Schema(tool.output.schema, `${name}.output.schema`, violations)
+  }
+  assert.deepEqual(violations, [])
+
+  for (const ro of ['pdf_ping', 'pdf_read', 'pdf_search']) {
+    assert.equal(registered.get(ro).isConcurrencySafe?.({}), true, `${ro} 应标记为并发安全`)
+  }
+  for (const rw of ['pdf_extract', 'pdf_render']) {
+    assert.equal(registered.get(rw).isConcurrencySafe, undefined, `${rw} 应保持串行（未声明 isConcurrencySafe）`)
+  }
 })

@@ -107,6 +107,7 @@ export function createReadTool(deps: ReadDeps): HostToolDefinition {
   return {
     name: 'pdf_read',
     description: '按 handle 读取 pdf_extract 已转换正文的指定页或页区间（页码是原文页码）。不重新转换；超出 maxChars 时按行边界截断并给出续读 offset。',
+    isConcurrencySafe: () => true,
     parameters: {
       type: 'object',
       properties: {

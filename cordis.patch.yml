@@ -7,7 +7,9 @@
 # 防腐层（src/host/shared.ts）也做了 cordis 根上下文双版本兼容与短轮询兜底。
 #
 # 安装：
-#   dsh plugin --profile <profile> add github:YuChenLiao/dsh-plugin-pdf-reader
+#   桌面端（DSH 0.4+）：优先使用内置插件管理器 UI 安装（desktop profile 由 Electron 独占管理）
+#   CLI（web / tui / 自定义 profile）：
+#     dsh plugin --profile <profile> add github:YuChenLiao/dsh-plugin-pdf-reader
 # 装完需重启 DSH。
 # ============================================================================
 

@@ -15,6 +15,7 @@ export type {
   HostSubprocessSpawnSpec,
   HostToolContentBlock,
   HostToolDefinition,
+  HostToolExec,
   HostToolOutput,
   HostToolsService,
   LoggerLike,
@@ -27,9 +28,14 @@ export {
   HOST_RESULT_SAFE_BUDGET,
   registerHostTool,
   resolveHostTools,
+  sanitizeLosslessJson,
   textBlock,
   type RegisterHostToolOptions,
 } from './tools.ts'
+export {
+  createWorkingDirectoryResolver,
+  type WorkingDirectoryResolver,
+} from './working-directory.ts'
 export {
   createProcessRunner,
   resolveHostSubprocess,

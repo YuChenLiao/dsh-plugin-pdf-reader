@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-pdf-reader",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DSH PDF 读取插件：大文件导航检索、按页精读与 PNG 看图兜底、加密支持、三档质量判定与宿主防腐层；fast / hybrid / fallback 三引擎可独立开关",
   "type": "module",
   "main": "lib/index.js",
@@ -42,7 +42,8 @@
     "typescript": "^5.9.3"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.2-rc.1 <0.5.0-0"
   },
   "keywords": [
     "dsh",

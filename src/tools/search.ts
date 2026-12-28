@@ -81,6 +81,7 @@ export function createSearchTool(deps: SearchDeps): HostToolDefinition {
   return {
     name: 'pdf_search',
     description: '在 pdf_extract 已缓存的正文中检索关键词或正则表达式，返回命中页码与上下文片段（不重新转换、毫秒级）。大文件先检索定位页码，再用 pdf_read 精读。',
+    isConcurrencySafe: () => true,
     parameters: {
       type: 'object',
       properties: {

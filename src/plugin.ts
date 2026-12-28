@@ -11,6 +11,7 @@ import { createRenderTool } from './tools/render.ts'
 import { CONFIG_DEFAULTS, resolveConfig, type PluginConfig } from './config.ts'
 import {
   createProcessRunner,
+  createWorkingDirectoryResolver,
   DisposerBag,
   provideShared,
   registerHostTool,
@@ -32,6 +33,7 @@ export { pageMarker, parsePageRange, splitPages, splitPagesWithNumbers, type Pag
 export { parseJavaVersion, detectJava } from './probe/java.ts'
 export {
   createProcessRunner,
+  createWorkingDirectoryResolver,
   HOST_RESULT_CEILING,
   HOST_RESULT_SAFE_BUDGET,
   HOST_ROOT_SYMBOL,
@@ -43,6 +45,7 @@ export {
   resolveHostTools,
   resolveLogger,
   runProcess,
+  sanitizeLosslessJson,
 } from './host/index.ts'
 export {
   cacheKey,
@@ -80,6 +83,7 @@ export function apply(ctx: HostContext, config: unknown): void {
 
   const registry: EngineRegistry = createEngineRegistry()
   const runner = createProcessRunner(ctx)
+  const resolveWorkingDir = createWorkingDirectoryResolver(ctx)
   const bag = new DisposerBag()
 
   bag.add(provideShared(ctx, 'pdfEngines', registry))
@@ -92,10 +96,10 @@ export function apply(ctx: HostContext, config: unknown): void {
       cacheDir: cfg.cacheDir,
       maxCacheMB: cfg.maxCacheMB,
     }),
-    createExtractTool({ registry, config: cfg }),
+    createExtractTool({ registry, config: cfg, resolveWorkingDir }),
     createReadTool({ config: cfg }),
     createSearchTool({ config: cfg }),
-    createRenderTool({ config: cfg }),
+    createRenderTool({ config: cfg, resolveWorkingDir }),
   ]
 
   for (const tool of tools) {

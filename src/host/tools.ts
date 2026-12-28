@@ -12,9 +12,38 @@ export const HOST_RESULT_CEILING = 8192
  */
 export const HOST_RESULT_SAFE_BUDGET = 7600
 
-/** 构造宿主认可的纯文本内容块（DSH 不接受裸 base64 image 块，图片一律走文件路径）。 */
+/** 构造宿主认可的纯文本内容块。 */
 export function textBlock(text: string): HostToolContentBlock[] {
   return [{ type: 'text', text }]
+}
+
+/**
+ * 规整为 DSH `snapshotJsonValue`（0.3+ / 0.4 工具执行管线）接受的无损 JSON 值：
+ * 剔除对象上的 `undefined` / `function` / `symbol` 键值，数组 `undefined` 转为 `null`，
+ * 将 `-0` 归一化为 `0`，非有限数字与循环引用转为 `null`。
+ */
+export function sanitizeLosslessJson(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null
+    return Object.is(value, -0) ? 0 : value
+  }
+  if (typeof value !== 'object') return null
+  if (seen.has(value)) return null
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => (item === undefined ? null : sanitizeLosslessJson(item, seen)))
+    }
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue
+      out[key] = sanitizeLosslessJson(item, seen)
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
 }
 
 /**
@@ -57,7 +86,11 @@ export function registerHostTool(
     return false
   }
   try {
-    const dispose = tools.register(spec)
+    const wrapped: HostToolDefinition = {
+      ...spec,
+      execute: async (args, exec) => sanitizeLosslessJson(await spec.execute(args, exec)),
+    }
+    const dispose = tools.register(wrapped)
     if (options?.track !== undefined) {
       options.track(dispose)
     } else if (typeof dispose === 'function') {
