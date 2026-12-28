@@ -6,7 +6,26 @@ import { dirname, join, resolve } from 'node:path'
 import { backendArgv, backendUrlOf, createHybridEngine, probePort, readHybridState, resolveHybridConfig } from '../lib/hybrid.js'
 
 const JAR = 'C:/x/lib/opendataloader-pdf-cli.jar'
-const ctx = { tools: { register: () => () => {} }, get: () => undefined }
+const fakeRunner = {
+  async run(spec) {
+    if (spec.argv[1] === '-version') {
+      return { code: 0, stdout: '', stderr: 'openjdk version "17.0.11" 2024-04-16 LTS', timedOut: false, aborted: false }
+    }
+    return { code: 0, stdout: '', stderr: '', timedOut: false, aborted: false }
+  },
+  spawnDetached() {
+    return { stop() {} }
+  },
+}
+
+async function waitUntil(check, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return Boolean(await check())
+}
 
 async function statePath() {
   const dir = await mkdtemp(join(tmpdir(), 'pdfhybrid-'))
@@ -16,7 +35,7 @@ async function statePath() {
 function engineWith(overrides = {}) {
   const seen = { runs: [], starts: 0, stops: 0 }
   const engine = createHybridEngine(
-    ctx,
+    fakeRunner,
     resolveHybridConfig({ enabled: true, acceptModelDownload: true, port: 5002, javaBinary: 'java', startTimeoutMs: 30, healthTimeoutMs: 50, ...(overrides.config ?? {}) }),
     {
       jarOf: overrides.jarOf ?? (() => JAR),
@@ -66,7 +85,7 @@ test('后端不通时 available 判不可用并在后台触发一次启动', asy
   const availability = await engine.available()
   assert.equal(availability.ok, false)
   assert.match(availability.reason, /docling 后端未就绪/)
-  await new Promise((resolve) => setTimeout(resolve, 10))
+  await waitUntil(() => seen.starts === 1)
   assert.equal(seen.starts, 1)
 })
 
@@ -113,12 +132,10 @@ test('探测失败会写状态文件，便于排查', async () => {
   const { engine } = engineWith({ probe: async () => false, stateFile })
   await engine.available()
   let state = null
-  const deadline = Date.now() + 2000
-  while (Date.now() < deadline) {
+  await waitUntil(async () => {
     state = await readHybridState(stateFile)
-    if (state !== null) break
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+    return state !== null
+  })
   assert.ok(state !== null)
   assert.equal(state.port, 5002)
   assert.match(state.status, /starting|failed/)
@@ -128,7 +145,7 @@ test('dispose 停掉自己拉起的后端', async () => {
   const stateFile = await statePath()
   const { engine, seen } = engineWith({ probe: async () => false, stateFile })
   await engine.available()
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  await waitUntil(() => seen.starts === 1)
   engine.dispose()
   assert.equal(seen.stops, 1)
 })
@@ -173,7 +190,7 @@ test('启动失败后可重试，不会被永久缓存', async () => {
   const stateFile = await statePath()
   let starts = 0
   const engine = createHybridEngine(
-    ctx,
+    fakeRunner,
     resolveHybridConfig({ enabled: true, acceptModelDownload: true, port: 5002, backendBinary: 'x', startTimeoutMs: 5, healthTimeoutMs: 5 }),
     {
       jarOf: () => JAR,
@@ -184,8 +201,9 @@ test('启动失败后可重试，不会被永久缓存', async () => {
     },
   )
   await engine.available(undefined, true)
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  await waitUntil(async () => starts === 1 && (await readHybridState(stateFile))?.status === 'failed')
+  await new Promise((resolve) => setTimeout(resolve, 10))
   await engine.available(undefined, true)
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  await waitUntil(() => starts === 2)
   assert.equal(starts, 2, '第一次失败后第二次应重试启动')
 })
