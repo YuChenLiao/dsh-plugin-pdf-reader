@@ -8,7 +8,7 @@
  * - 后端仅接受显式调用（`explicitOnly: true`），不进入自动链。
  */
 import { connect } from 'node:net'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, rename, writeFile, mkdir } from 'node:fs/promises'
 import { dirname as pathDirname, join } from 'node:path'
 import { detectJava } from '../probe/java.ts'
 import { createProcessRunner, type HostContext, type ProcessRunner, type RunResult, type RunSpec } from '../host/index.ts'
@@ -162,9 +162,19 @@ export function createHybridEngine(runner: ProcessRunner | undefined, cfg: Hybri
 
   const isRemote = (): boolean => cfg.hybridUrl !== undefined
 
+  let stateSeq = 0
   const writeState = async (state: HybridState): Promise<void> => {
-    await mkdir(pathDirname(stateFile), { recursive: true }).catch(() => undefined)
-    await writeFile(stateFile, JSON.stringify(state, null, 2), 'utf8').catch(() => undefined)
+    const dir = pathDirname(stateFile)
+    const payload = JSON.stringify(state, null, 2)
+    await mkdir(dir, { recursive: true }).catch(() => undefined)
+    stateSeq += 1
+    const tmp = `${stateFile}.${process.pid}.${stateSeq}.tmp`
+    try {
+      await writeFile(tmp, payload, 'utf8')
+      await rename(tmp, stateFile)
+    } catch {
+      await writeFile(stateFile, payload, 'utf8').catch(() => undefined)
+    }
   }
 
   /** 后台启动后端并轮询端口；并发调用共享同一个 promise。 */

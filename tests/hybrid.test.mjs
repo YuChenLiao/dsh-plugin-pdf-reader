@@ -112,8 +112,13 @@ test('探测失败会写状态文件，便于排查', async () => {
   const stateFile = await statePath()
   const { engine } = engineWith({ probe: async () => false, stateFile })
   await engine.available()
-  await new Promise((resolve) => setTimeout(resolve, 30))
-  const state = await readHybridState(stateFile)
+  let state = null
+  const deadline = Date.now() + 2000
+  while (Date.now() < deadline) {
+    state = await readHybridState(stateFile)
+    if (state !== null) break
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
   assert.ok(state !== null)
   assert.equal(state.port, 5002)
   assert.match(state.status, /starting|failed/)
